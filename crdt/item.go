@@ -76,9 +76,8 @@ func strPtr(s string) *string { return &s }
 // conflict-resolution algorithm. After integrate returns, Left and Right
 // reflect the item's final position.
 //
-// offset > 0 is only needed when the item partially overlaps an existing item
-// in the store (a split scenario during update decoding). For Phase 2 all
-// items arrive cleanly (offset = 0).
+// offset skips an already integrated prefix when the item's range partially
+// overlaps the store, either during decoding or when retrying a parked item.
 func (item *Item) integrate(txn *Transaction, offset int) {
 	if !txn.work(1) {
 		return
@@ -146,7 +145,7 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 			if !txn.work(1) {
 				return
 			}
-			if item.ParentSub != nil && !parentSubEqual(item.ParentSub, o.ParentSub) {
+			if !parentSubEqual(item.ParentSub, o.ParentSub) {
 				o = o.Right
 				continue
 			}
@@ -238,6 +237,9 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 		item.Parent.length += item.Content.Len()
 		if item.Right != nil {
 			if hint > 0 {
+				if l := item.Left; l != nil && (l.Deleted || !l.Content.IsCountable()) {
+					item.Parent.dropUncountedMarkersAt(hint)
+				}
 				item.Parent.updateMarkerChanges(hint, item.Content.Len())
 			} else {
 				item.Parent.clearMarkers()
@@ -324,6 +326,8 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 	// so their deletes skip the walk entirely (#86 final fix).
 	if _, ok := item.Content.(*ContentFormat); ok && item.Parent != nil {
 		item.Parent.hasFormatting = true
+		item.Parent.fmtGen++
+		item.Parent.cleanFormatting = true
 	}
 
 	// If this item wraps a nested type, set the back-pointer so the type
@@ -397,6 +401,12 @@ func (item *Item) integrate(txn *Transaction, offset int) {
 		}
 	}
 
+	// Yjs Item.integrate deletes an item whose parent is already deleted: a
+	// write into a nested type that a concurrent peer removed is never live.
+	if item.Parent != nil && item.Parent.item != nil && item.Parent.item.Deleted && !item.Deleted {
+		item.delete(txn)
+	}
+
 	if item.Parent != nil {
 		txn.addChanged(item.Parent, parentSubKey(item.ParentSub))
 	}
@@ -426,69 +436,104 @@ func (item *Item) lastID() ID {
 // cannot leave stale markers.
 //
 // Cascade: when this item wraps a ContentType (nested YMap/YArray/YText/…),
-// every child item is recursively deleted so the delete-set encoded on the
-// wire includes the children's clocks. Without this, peers that held the
-// same nested type would see inner items as live after the outer container
-// was deleted (Yjs JS Item.delete walks content.getContent() identically;
-// yrs Block::delete does the same). See #72 vector B1.
+// every child item is deleted so the delete-set encoded on the wire includes
+// the children's clocks. Without this, peers that held the same nested type
+// would see inner items as live after the outer container was deleted (Yjs JS
+// Item.delete walks content.getContent() identically; yrs Block::delete does
+// the same). See #72 vector B1. The cascade visits items depth-first, in the
+// order a recursive walk would, but moves between them through parent links
+// (nextDeleteItem), so a remotely built tree of any depth deletes without
+// growing the goroutine stack.
 func (item *Item) delete(txn *Transaction) {
-	if !txn.work(1) || !txn.allocate(128) {
-		return
-	}
-	if item.Deleted {
-		return
-	}
-	item.Deleted = true
-	if item.Parent != nil && item.Content.IsCountable() {
-		item.Parent.length -= item.Content.Len()
-		if !txn.Local {
-			item.Parent.clearMarkers()
+	for current := item; current != nil; {
+		if !txn.work(1) {
+			return
 		}
-	}
-	// Move-related deletes change rendered positions in ways the plain
-	// updateMarkerChanges index-shift can't model (G5): tombstoning a
-	// ContentMove stops it rendering its target at the destination (the target
-	// may re-render at its origin), and tombstoning a moved-away item removes a
-	// rendered position at the destination rather than at the item's physical
-	// slot. Either way, clear all markers — always safe, and independent of
-	// txn.Local since local move-deletes also take this path. ContentMove is
-	// non-countable, so the block above never runs for it.
-	if item.Parent != nil {
-		if cm, ok := item.Content.(*ContentMove); ok {
-			item.Parent.clearMarkers()
-			rearbitrateMove(txn, item, cm)
-		} else if item.MovedBy != nil {
-			item.Parent.clearMarkers()
+		if current.Deleted {
+			current = nextDeleteItem(txn.budget, current, item)
+			continue
 		}
-	}
-	txn.deleteSet.add(item.ID, item.Content.Len())
-	if item.Parent != nil {
-		txn.addChanged(item.Parent, parentSubKey(item.ParentSub))
-	}
 
-	// Recurse into nested-type children so their clocks land in the
-	// delete-set too. Recursive call handles arbitrarily-deep nesting.
-	if ct, ok := item.Content.(*ContentType); ok && ct.Type != nil {
-		for child := ct.Type.start; child != nil; child = child.Right {
-			if !txn.work(1) {
-				return
-			}
-			if !child.Deleted {
-				child.delete(txn)
+		if !txn.allocate(128) {
+			return
+		}
+		current.Deleted = true
+		if _, ok := current.Content.(*ContentFormat); ok && current.Parent != nil {
+			current.Parent.fmtGen++
+		}
+		if current.Parent != nil && current.Content.IsCountable() {
+			current.Parent.length -= current.Content.Len()
+			if !txn.Local {
+				current.Parent.clearMarkers()
 			}
 		}
-	}
-
-	// #63 — subdocument removal. Cancel an add-in-same-txn; else mark removed.
-	// GC does not remove subdocs (matches Yjs ContentDoc: gc is a no-op).
-	if cd, ok := item.Content.(*ContentDoc); ok && cd.Doc != nil {
-		if _, added := txn.subdocsAdded[cd.Doc]; added {
-			delete(txn.subdocsAdded, cd.Doc)
-			delete(txn.subdocsLoaded, cd.Doc)
-		} else {
-			txn.addSubdocRemoved(cd.Doc)
+		// Move-related deletes change rendered positions in ways the plain
+		// updateMarkerChanges index-shift can't model (G5): tombstoning a
+		// ContentMove stops it rendering its target at the destination (the target
+		// may re-render at its origin), and tombstoning a moved-away item removes a
+		// rendered position at the destination rather than at the item's physical
+		// slot. Either way, clear all markers — always safe, and independent of
+		// txn.Local since local move-deletes also take this path. ContentMove is
+		// non-countable, so the block above never runs for it.
+		if current.Parent != nil {
+			if cm, ok := current.Content.(*ContentMove); ok {
+				current.Parent.clearMarkers()
+				rearbitrateMove(txn, current, cm)
+			} else if current.MovedBy != nil {
+				current.Parent.clearMarkers()
+			}
 		}
+		txn.deleteSet.add(current.ID, current.Content.Len())
+		if current.Parent != nil {
+			txn.addChanged(current.Parent, parentSubKey(current.ParentSub))
+		}
+
+		// #63 — subdocument removal. Cancel an add-in-same-txn; else mark removed.
+		// GC does not remove subdocs (matches Yjs ContentDoc: gc is a no-op).
+		if cd, ok := current.Content.(*ContentDoc); ok && cd.Doc != nil {
+			if _, added := txn.subdocsAdded[cd.Doc]; added {
+				delete(txn.subdocsAdded, cd.Doc)
+				delete(txn.subdocsLoaded, cd.Doc)
+			} else {
+				txn.addSubdocRemoved(cd.Doc)
+			}
+		}
+
+		if ct, ok := current.Content.(*ContentType); ok && ct.Type != nil {
+			child := ct.Type.start
+			for child != nil && child.Deleted {
+				if !txn.work(1) {
+					return
+				}
+				child = child.Right
+			}
+			if child != nil {
+				current = child
+				continue
+			}
+		}
+		current = nextDeleteItem(txn.budget, current, item)
 	}
+}
+
+// nextDeleteItem returns the item after current in root's depth-first cascade:
+// the next live sibling of current or of its nearest ancestor below root, or
+// nil once the walk is back at root.
+func nextDeleteItem(budget *ProcessingBudget, current, root *Item) *Item {
+	for current != root {
+		budget.mustWork(1)
+		for sibling := current.Right; sibling != nil; sibling = sibling.Right {
+			budget.mustWork(1)
+			if !sibling.Deleted {
+				return sibling
+			}
+		}
+		if current.Parent == nil || current.Parent.item == nil {
+			return nil
+		}
+		current = current.Parent.item
+	}
+	return nil
 }
 
 // splitItem splits item at offset, returning the new right half.
@@ -563,6 +608,7 @@ func originIDEquals(a, b *ID) bool {
 // winner the first time so computeDelta can tell where the target rendered.
 func (txn *Transaction) setMovedBy(target, move *Item) {
 	if _, seen := txn.movedBefore[target]; !seen {
+		txn.budget.mustAllocate(128)
 		if txn.movedBefore == nil {
 			txn.movedBefore = make(map[*Item]*Item)
 		}
@@ -583,6 +629,7 @@ func rearbitrateMove(txn *Transaction, move *Item, cm *ContentMove) {
 		return
 	}
 	txn.setMovedBy(target, nil)
+	txn.budget.mustAllocate(192)
 	if txn.rearbitrate == nil {
 		txn.rearbitrate = make(map[*abstractType]map[*Item]struct{})
 	}
@@ -613,6 +660,7 @@ func moveBeats(m, w *Item) bool {
 // move; a deleted parent (a cascade) renders nothing, so it is skipped.
 func rearbitrateMoves(txn *Transaction) {
 	for parent, targets := range txn.rearbitrate {
+		txn.budget.mustWork(uint64(len(targets)) + 1)
 		if pi := parent.item; pi != nil && pi.Deleted {
 			continue
 		}
@@ -620,6 +668,7 @@ func rearbitrateMoves(txn *Transaction) {
 			txn.setMovedBy(target, nil)
 		}
 		for it := parent.start; it != nil; it = it.Right {
+			txn.budget.mustWork(1)
 			c, ok := it.Content.(*ContentMove)
 			if !ok || it.Deleted || c.Target == nil {
 				continue

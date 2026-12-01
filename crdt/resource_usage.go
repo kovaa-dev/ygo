@@ -86,6 +86,18 @@ func (d *Doc) ResourceUsage(budget *ProcessingBudget) (ResourceUsage, error) {
 		}
 		return true
 	}
+	cacheUsage := func(t *abstractType) bool {
+		attrs := &t.attrCache.attrs
+		if !add(uint64(cap(attrs.keys))*16 + uint64(len(attrs.vals))*128) {
+			return false
+		}
+		for k, v := range attrs.vals {
+			if !value(k) || !value(v) {
+				return false
+			}
+		}
+		return true
+	}
 	itemUsage := func(item *Item) bool {
 		if !budget.step(1) {
 			return false
@@ -112,7 +124,7 @@ func (d *Doc) ResourceUsage(budget *ProcessingBudget) (ResourceUsage, error) {
 			return value(c.Key) && value(c.Val)
 		case *ContentType:
 			if c.Type != nil {
-				return value(c.Type.name)
+				return value(c.Type.name) && cacheUsage(c.Type)
 			}
 		case *ContentDoc:
 			if c.Doc != nil {
@@ -124,8 +136,8 @@ func (d *Doc) ResourceUsage(budget *ProcessingBudget) (ResourceUsage, error) {
 	if !add(uint64(len(d.share))*512 + uint64(len(d.store.clients))*256) {
 		return ResourceUsage{}, budget.err
 	}
-	for name := range d.share {
-		if !budget.step(1) || !value(name) {
+	for name, root := range d.share {
+		if !budget.step(1) || !value(name) || !cacheUsage(root.baseType()) {
 			return ResourceUsage{}, budget.err
 		}
 	}

@@ -105,7 +105,10 @@ func (b *ProcessingBudget) decoder() *encoding.DecodeBudget {
 // paths skip commit cleanup and all observers. Successful calls retain ordinary
 // integration, pending resolution, compaction and GC. Legacy APIs are unchanged.
 func ApplyUpdateV1WithBudget(doc *Doc, update []byte, origin any, budget *ProcessingBudget) (err error) {
-	return doc.TransactWithBudget(func(txn *Transaction) error { return applyV1Txn(txn, update) }, budget, origin)
+	return doc.TransactWithBudget(func(txn *Transaction) error {
+		txn.Local = false
+		return applyV1Txn(txn, update)
+	}, budget, origin)
 }
 
 // TransactWithBudget runs local mutations on an exclusively owned, observer-free
@@ -147,7 +150,7 @@ func (doc *Doc) TransactWithBudget(fn func(*Transaction) error, budget *Processi
 	if !budget.allocate(uint64(len(doc.store.clients))*128 + 1024) {
 		return budget.err
 	}
-	txn := &Transaction{doc: doc, Origin: origin, Local: true, deleteSet: newDeleteSet(), beforeState: doc.store.StateVector(), changed: make(map[*abstractType]map[string]struct{}, 4), ctx: budget.Context, budget: budget}
+	txn := &Transaction{doc: doc, Origin: origin, Local: true, deleteSet: newOrderedDeleteSet(), beforeState: doc.store.StateVector(), changed: make(map[*abstractType]changedType, 4), ctx: budget.Context, budget: budget}
 	if txn.ctx == nil {
 		txn.ctx = context.Background()
 	}
@@ -198,7 +201,7 @@ func (doc *Doc) TransactWithBudget(fn func(*Transaction) error, budget *Processi
 				changedBytes += uint64(len(key) + 128)
 			}
 		}
-		for typ, keys := range txn.changed {
+		for typ, change := range txn.changed {
 			root := typ
 			var nestedKey *string
 			for root.item != nil {
@@ -238,7 +241,7 @@ func (doc *Doc) TransactWithBudget(fn func(*Transaction) error, budget *Processi
 				return true
 			}
 			if typ == root {
-				for key := range keys {
+				for key := range change.keys {
 					if !add(key) {
 						return budget.err
 					}
@@ -253,6 +256,7 @@ func (doc *Doc) TransactWithBudget(fn func(*Transaction) error, budget *Processi
 	if !budget.step(uint64(len(doc.store.clients))) || !budget.allocate(uint64(len(doc.store.clients))*128) {
 		return budget.err
 	}
+	rearbitrateMoves(txn)
 	txn.afterState = doc.store.StateVector()
 	squashRuns(txn)
 	if !budget.step(0) {
@@ -262,11 +266,20 @@ func (doc *Doc) TransactWithBudget(fn func(*Transaction) error, budget *Processi
 	if !budget.step(0) {
 		return budget.err
 	}
+	cleanup := doc.prepareRemoteCleanup(txn)
 	if doc.gc && doc.undoManagerCount == 0 {
 		gcTxnDeleteSet(doc, txn)
 	}
 	if !budget.step(0) {
 		return budget.err
+	}
+	if cleanup {
+		if _, _, p := doc.formattingCleanupLocked(txn); p != nil {
+			panic(p)
+		}
+		if !budget.step(0) {
+			return budget.err
+		}
 	}
 	for sd := range txn.subdocsAdded {
 		if !budget.step(1) {

@@ -1,3 +1,11 @@
+## Fork integration with upstream v1.57.1
+
+This revision merges the official v1.57.1 tag into the server fork at
+`d0f5178`. It retains the bounded apply, inspection, encoding, compact
+object and changed-key APIs. The budgeted V1 path follows upstream remote
+text cleanup and concurrent edit ordering, and accepts checkpoints written
+by the previous fork.
+
 ## Fork integration — 2026-10-08 (unreleased)
 
 This fork snapshot combines upstream main through `07bd8f62` with contribution
@@ -18,6 +26,832 @@ operational charges, not an exact heap/RSS limit.
 This is an immutable fork snapshot, not a tagged upstream release. Separate
 upstream proposals and their benchmark comparisons remain in BENCHMARKS.md;
 those tables do not claim measurements of this combined snapshot.
+
+## v1.57.1
+
+**Who is affected: anyone storing binary or composite values in text
+formatting attributes, and anyone that reuses the buffer it hands to
+`ApplyUpdateV2`.**
+
+- **A binary value decoded from a V2 update is copied.** It used to point into
+  the caller's update buffer, so reusing or pooling that buffer changed the
+  document underneath you. Nothing in the API said the buffer had to outlive
+  the call, and it no longer has to.
+- **Attribute values compare as Yjs compares them.** The old comparison was
+  `reflect.DeepEqual`, which is stricter than Yjs on scalars — `int64(1)` and
+  `float64(1)` were two values where Yjs sees one number — and each
+  disagreement wrote a format marker Yjs does not write. A nested object still
+  compares by content, not by Yjs's identity rule, because ygo copies the maps
+  and slices you pass and so can never hold your object. If you rely on the
+  exact markers a document holds, a document edited by this version can differ
+  from one edited by an earlier one.
+- **A binary attribute goes into a V1 update in Yjs's form.** It went out as
+  base64. Note that V1 format values are JSON and JSON has no binary type, so
+  neither form gives you a `[]byte` back: a Yjs peer read the old value as the
+  string `"AQI="`, and reads the new one as an object keyed by index, which is
+  what it reads from its own peers. V2 is unaffected and still carries the
+  type. Documents written before this version keep the base64 string they
+  already hold, and still read back as that string.
+
+## v1.57.0
+
+- **New: `crdt.ApplyUpdateV1Held`.** It applies a V1 update as
+  `ApplyUpdateV1Landed` does and also reports whether the document already
+  held all of it, so a peer that holds the same document needs none of it.
+- **V1 updates and state vectors list clients as Yjs does.** With more than
+  one client, the V1 encoders now write clients in descending order, so their
+  bytes equal Yjs's. A reader of the bytes sees the same document; only code
+  that compares V1 bytes with bytes ygo wrote before sees a change.
+- **The update `OnUpdate` hands out carries only the transaction's
+  deletions.** It carried every deletion the document held, so each update
+  grew with the document's history: after 1,000 separate deletions, a
+  one-character insert gave a 2,951-byte update where Yjs sends 12. Every
+  `provider/websocket` server stores, relays and broadcasts these updates. A
+  reader that keeps every update, as the persistence adapters do, still holds
+  every deletion. A reader that kept only the newest update and relied on it
+  to list every earlier deletion must keep them all, or read the state with
+  `EncodeStateAsUpdateV1`, which still writes every deletion.
+- **A panicking commit no longer wedges a document.** A panic raised while a
+  transaction committed left the document's write lock held, and every later
+  use of that document blocked forever. Inserting a value the encoder refuses
+  — a channel, say — into a document with an `OnUpdate` observer reached it.
+  The panic still reaches the caller; the document stays usable.
+- **`OnUpdate` runs only for a transaction that changes the document.** It
+  ran after every transaction, also for an update the document already held
+  (a client that reconnects sends again what the server did not
+  acknowledge), a delete of deleted content, or an empty `Transact`. A
+  refused apply that integrated part of its update still calls it for that
+  part, as Yjs does. If your code expected one call per transaction, use
+  `OnAfterTransaction`, which still runs for every transaction. A
+  `provider/websocket` server no longer stores or relay-publishes such an
+  update, and does not send a peer's update to the other peers when the room
+  already held all of it; an update the room parks still goes to them.
+  `Server.Apply` returns `ErrNoChanges` when `fn`'s transactions change
+  nothing. Treat it as a benign outcome rather than a failure: the document
+  already held what `fn` asked for. A caller that retries, alarms or answers
+  5xx on any non-nil error should single it out with `errors.Is`.
+- **The update is encoded after the transaction's GC.** Content that one
+  transaction both inserted and deleted went out in full, where Yjs sends a
+  `ContentDeleted` tombstone; relays sent it to peers and persistence stored
+  it. Such updates are now smaller, for local transactions and remote
+  applies. Yjs also merges some adjacent deleted structs into one before it
+  encodes, and ygo does not yet, so such an update can still differ from
+  Yjs's bytes. The update `ApplyUpdateV1Landed` returns for a failed apply
+  is encoded at the same point. Peers on either version
+  converge, and updates an earlier version stored load as before. With GC
+  off, or with an `UndoManager` attached, the bytes do not change.
+- **`OnAfterTransaction` runs before `OnUpdate`.** ygo called `OnUpdate`
+  first; Yjs emits `afterTransaction` first, so code ported from Yjs that
+  reads state set in `afterTransaction` from its `update` handler saw it one
+  transaction late. A transaction started inside an `OnAfterTransaction`
+  callback now emits its update before the outer transaction's update, as one
+  started inside an observer already did; Yjs queues it until the outer one
+  is done. Peers and stored update logs still
+  converge.
+- **A panicking observer no longer stops the other observers.** The other
+  observers of the same type, the deep observers, `OnAfterTransaction`,
+  `OnUpdate` and `OnSubdocs` did not run, so a relay or a store that listens
+  on `OnUpdate` lost that transaction's update. Now every observer runs, and
+  then the panic reaches the caller of `Transact` or `ApplyUpdate` as before.
+  If more than one observer panics, the caller gets the last panic, as in
+  Yjs. Other observers now run after an observer panics, so they must not
+  expect the panicking observer's work to be complete.
+- **A write into a deleted nested type calls no observers.** It called that
+  type's observers and the deep observers of its ancestors, also for a peer's
+  write made before the peer saw the deletion (with GC off), and deleting a
+  nested type that had children called its own `Observe` and `ObserveDeep`.
+  Code that relied on these calls to see that a type was deleted must use the
+  observers of the type that lost the entry, which still fire for the
+  deletion.
+- **Observers fire in a fixed order.** The observers of the types a
+  transaction changed fired in Go map order, which changes from run to run.
+  Now `Observe` callbacks fire in the order the transaction first changed each
+  type, then `ObserveDeep` callbacks fire for each changed type and its
+  ancestors in that order, as in Yjs. For an applied update, the order is the
+  order its structs integrate, then the order of its deletions.
+- **A text whose own observer panics does not start the format cleanup.**
+  After a remote change, ygo deletes the format markers the change left
+  redundant, in a separate transaction with a nil origin. It still did so for
+  a text whose observer panicked, and a panic in any type observer before the
+  decision skipped the cleanup for every text. Now each text decides for
+  itself, as in Yjs. Where markers stay, text inserted there later can take
+  their formatting, as it does in Yjs.
+- **A local delete of formatted text cleans up format markers as Yjs does.**
+  `YText.Delete` used its own rule, which kept some markers Yjs deletes and
+  deleted some Yjs keeps, and `ApplyDelta`'s delete deleted none. The same
+  edits then gave different documents in ygo and in Yjs, and text a peer
+  inserted next to such a marker at the same time could get different
+  formatting. Both now use Yjs's `deleteText` rule.
+- **Faster delete sets.** Sorting a delete set no longer allocates. The bytes
+  are unchanged.
+- **Faster full-state encodes and snapshots after deletions.** The delete set
+  that `EncodeStateAsUpdateV1`, `EncodeStateAsUpdateV2`, `CaptureSnapshot` and
+  `DeleteSetFromDoc` write is built in one pass. The bytes are unchanged.
+- **Faster encodes against a state vector.** `EncodeStateAsUpdateV1`,
+  `EncodeStateAsUpdateV2` and the update each transaction hands to `OnUpdate`
+  no longer visit every item the peer already has. The bytes are unchanged.
+
+## v1.56.2
+
+**Who is affected: clustered deployments whose rooms can be evicted and
+re-created while `AttachRelay` is still running.** The exposure is the same
+attach window v1.56.1 addressed — a relay that delivers traffic from inside
+`Start` — with a room that leaves and comes back inside it.
+
+v1.56.1 holds a room's `RoomActivated` back for the length of the attach
+window and issues it once `Start` returns. Those held activations were
+tracked by room name. A room leaves `s.rooms` before its teardown runs — the
+teardown first waits for the room's persistence goroutine to drain — so a
+replacement under the same name can be created, and hold its own activation,
+while its predecessor's teardown is still pending. The predecessor's teardown
+then took whatever entry sat under that name, which was the replacement's: the
+resident room was never offered to the relay, and with a relay that subscribes
+per room it stayed unsubscribed for as long as it was resident. Edits from the
+other nodes never arrived, and the room silently diverged across the cluster.
+The mirror case cost a subscription the other way, with the teardown waiting
+out an in-flight activation and then issuing a `RoomDeactivated` that
+unsubscribed the room still using it.
+
+Held activations are now keyed by room instance, so a teardown settles only
+its own room's activation and a replacement keeps its own. The rest of the
+attach handshake is unchanged.
+
+## v1.56.1
+
+**Who is affected: clustered deployments that call `AttachRelay` on a relay
+other nodes are already publishing on.** What matters is whether the relay
+delivers anything while `Start` runs, not whether this server is taking
+connections yet: the delivery itself creates the room, so attaching before
+you serve — what `cmd/ygo-server` does — narrows the window but does not
+close it.
+
+`AttachRelay` started the relay before recording it on the server. A message
+delivered in that window found the server unattached: the room it created came
+up with no outbound lane, no observers publishing its changes, and no
+`RoomActivated` call. The room stayed unwired until it unloaded, so its peers'
+edits on this node never reached the other nodes, and with a relay that
+subscribes per room the other nodes' edits never reached it either. The room
+silently split across the cluster until the last peer left it. The same window
+also left the echo sentinel nil, and all four attach fields were read without
+the lock that guarded the writes, which the race detector reported.
+
+The attach state is now a single value committed **before** `relay.Start`, and
+undone if `Start` fails — so a failed `Start` still leaves the server
+unattached and the call retryable, as before.
+
+A room created in that window keeps its outbound backlog on its lane until
+`Start` returns, and its `RoomActivated` is held back and issued once `Start`
+succeeds — a relay that subscribes per room cannot accept an activation
+before then, and nothing repeats the call, so the room would never be
+subscribed. Publishing to a relay that has not finished starting invites
+a refusal, and the payload is already off the lane by then, so the edit would
+be lost rather than retried.
+
+**Behaviour change for relay implementations.** Because the server is wired
+before `Start` runs, a relay can now receive `RoomActivated` and `Publish`
+calls before its own `Start` has returned, and a custom relay that assumes
+`Start` completes first should be checked. Both bundled relays handle it.
+`MemRelay`'s callbacks do not depend on `Start`. The Redis relay's
+`RoomActivated` already blocked on the lock `Start` holds and then subscribed
+normally, but its `Publish` returned `ErrRelayNotStarted` for as long as
+`Start` was running — contradicting its own documented contract, which
+reserves that error for a relay `Start` has not been called on. `Publish` now
+waits for an in-flight `Start` and publishes once it finishes; it still fails
+fast when no `Start` has been called, and when the `Start` that ran failed.
+
+`RoomActivated` and `RoomDeactivated` now wait one out as well. Taking the
+relay's lock only made them wait out a `Start` that already held it: a room
+activated before `Start` reached the lock was dropped silently and never
+subscribed, and nothing repeats the call.
+
+Two further fixes on the same attach path: `Shutdown` cancelled the relay
+context only after joining the outbound lane workers, so it could hang
+forever on an attach that had not finished, and `Sink.Inject` stamped its
+echo-guard origin before loading the room — if the attach was rolled back and
+retried while that load blocked, the room's observers held a different
+sentinel and published the remote update straight back to the cluster.
+
+No API changes.
+
+## v1.56.0
+
+**Who is affected: servers that set `Server.OnPeerUpdate` and need to know who
+sent each update.** Everyone else sees no change.
+
+`ConnectionConfig` gains `Identity any`. Return it from `Server.Authorize`
+with whatever names the connection's user, and `Server.OnPeerUpdate` receives
+it as `PeerUpdateInfo.Identity` with every update that connection sends. ygo
+never reads the value.
+
+**It identifies the sender, not the author.** A reconnecting client answers
+sync step-1 with a step-2 carrying everything it holds, items other users
+authored included, and that frame reaches the hook under the reconnecting
+connection's identity. `OnPeerUpdate` also fires only for peers on this node:
+updates relayed from other cluster nodes, and `Server.Apply`, bypass it. An
+audit log built on `Identity` alone will therefore both misattribute and miss
+edits; for per-item authorship read the client IDs in `PeerUpdateInfo.Update`,
+which are the CRDT's own and are not an authenticated identity either.
+
+`Server.OnTokenAuth` replaces the connection's whole `ConnectionConfig` when it
+accepts a token, as it already did for `ReadOnly`. A hook that returns no
+`Identity` therefore clears the one `Authorize` attached, and one that returns
+only an `Identity` clears `ReadOnly` — making a read-only connection
+read-write. Return both. Connections accepted by `AuthFunc`, or with no auth
+hook, carry a nil `Identity` until an accepted token supplies one.
+
+
+## v1.55.0
+
+**Who is affected: servers that bridge many awareness clients over a single
+websocket connection.** Everyone else sees no change.
+
+`Server.MaxAwarenessClientsPerConn` is new and on by default. A client can claim
+any awareness client ID, so one connection could fill a room's presence budget
+and, with a relay attached, have the fabricated IDs fanned to every node that
+holds the room. Each entry of a frame is now judged as the room applies it: an
+entry that would take a connection past the cap is refused, logged at debug,
+and reaches neither the room, its other peers nor the relay, while the rest of
+the frame applies.
+
+`0`, the default, selects 64. A negative value disables the gate and restores
+the previous behaviour, and a positive value is used as given. This inverts the
+`0 = unlimited` convention of `MaxAwarenessBytesPerRoom` and
+`MaxAwarenessClientsPerRoom`.
+
+The cap is not a limit on room size. Only client IDs the connection introduced
+that are still live count against it. A browser tab introduces one. The
+timeout-removal broadcasts y-protocols clients send, which name other clients'
+IDs as nulls, and the full-state echoes they send, which re-assert IDs the room
+already holds, cost nothing.
+
+Because a removal frees the slot, the cap bounds concurrent presence rather
+than how many IDs a connection creates over its lifetime: each ID a connection
+introduces and retires leaves a tombstone. `MaxAwarenessClientsPerRoom` bounds
+tombstones, and `AwarenessExpiry` reclaims them; neither is on by default, so
+set both if untrusted peers can reach the server.
+
+An embedder that fans many users through one connection introduces as many IDs
+as it carries, so it must raise the cap or disable it. The setting is
+server-wide: a trusted bridge beside untrusted browsers raises it for all of
+them.
+
+With the gate on, peers can no longer claim client ID `0`, the room's own
+awareness client: no removal from the wire could retire it, so it stayed until
+the room was evicted. Disconnect behaviour also narrows. A connection's
+departure removes the awareness IDs it introduced and has not itself removed,
+where before it removed every ID the connection had ever named in a frame.
+Presence a connection only updated — an ID another connection or the relay
+introduced — stays with whoever introduced it until that owner leaves,
+`AwarenessExpiry` sweeps it, or the room is evicted. Set `AwarenessExpiry` if your clients take
+over each other's IDs. Disabling the gate with a negative value keeps the old
+tracking ceiling, but tracks only IDs named by entries the room applied.
+
+**Who is affected: servers that set `MaxAwarenessClientsPerRoom`.**
+
+Removal tombstones count toward the cap, so churn could fill a room with them
+and lock new clients out until `AwarenessExpiry` reclaimed them, or for good
+without it. Now a new client asserting presence at the cap reclaims the oldest
+tombstone instead. An unseen client's removal is still refused at the cap, and
+so is a newcomer when every entry is live. The reclaimed tombstone's clock is
+forgotten early, the same trade-off `PurgeTombstones` makes after its grace
+period, though here it can happen without `AwarenessExpiry`: a delayed stale
+update for that client is then accepted as new.
+
+**Who is affected: clustered servers that want to keep relayed presence from
+crowding out local clients.** Opt-in; nothing changes unless you set it.
+
+`Server.MaxForeignAwarenessClients` refuses presence relayed from another node,
+for a client ID that is not currently live (new, or removed and returning), once
+the room holds this many live awareness entries. A client that is live keeps
+updating. `0`, the default, disables it, and a value at or above a bounded
+`MaxAwarenessClientsPerRoom` has no effect.
+
+Sizing needs care, because a number that looks safe shuts out most of a room:
+
+- Set it as a large fraction of `MaxAwarenessClientsPerRoom`. Reserving
+  roughly 1/8 of the cap for local clients is a reasonable starting point.
+- In an N-node cluster, relayed presence is legitimately about (N-1)/N of a
+  room's users, so the reservation you want is the small side. A sub-cap sized
+  like a minority quota shuts out most of the room.
+- `Inject` creates a room with no local peers when it is not resident, and all
+  presence in it is relayed. There the sub-cap is that node's entire presence
+  ceiling for the room. Without it the ceiling is `MaxAwarenessClientsPerRoom`,
+  or none when that is unset.
+- The threshold counts all live entries, local and relayed, so once local
+  clients fill the room, relayed presence is shut out sooner than a true
+  per-origin quota would shut it out.
+
+A refused entry is skipped without an error, so the relay does not see a routine
+refusal as a delivery failure.
+
+Local peers now receive an awareness frame as sent only when the room applied
+it exactly; otherwise they get the room's state for the clients it applied, so
+presence the room refused, discarded as stale or dropped as invalid no longer
+reaches them. It also stops the server re-broadcasting the equal-clock echoes
+y-websocket clients send of every awareness update they apply, so an update
+costs about N frames in a room of N clients rather than N².
+
+New exported API in `awareness`: `Awareness.ApplyUpdateWith` with
+`ApplyOptions`, `AdmitEntry` and `ApplyResult`, which the server uses for both
+caps, and `Awareness.SetMaxForeignClients`. `docs/CLUSTERING.md` covers both
+settings.
+
+**`YText.WalkFormatting` exposes live formatting boundaries.** Concurrent
+formatting and deletion can leave formatting markers without visible text.
+`ToDelta` describes visible text, so those markers are absent from its output.
+Applications that validate formatting keys and values or account for live CRDT
+items can inspect them through the new callback. `YXmlText` inherits the method.
+
+The walk holds the document read lock. Call it outside transactions, and do not
+mutate values or call document APIs from the callback. Returning an error stops
+the walk and returns that error unchanged. The helper does not modify the
+document or change merging, encoding, or existing readers.
+
+Closes #317.
+
+**Accessing a root as a different type now panics instead of discarding it.**
+The first accessor fixes a named root's type for the document's lifetime.
+`GetText("x")` after `GetMap("x")` used to replace the map and lose its
+contents; it now panics with an error wrapping the new `crdt.ErrRootTypeMismatch`
+and leaves the map unchanged. A root that has only arrived in a peer's update
+has no type yet, so the first local accessor still decides it, as in Yjs. Code
+that relied on the silent replacement now panics. The mobile bindings recover
+the panic: methods with an error return return one wrapping
+`crdt.ErrRootTypeMismatch`, and `GetText` returns `""`, so a mismatch cannot
+crash the iOS or Android host app. Closes #293.
+
+## v1.54.0
+
+**Who is affected: anyone who applies updates from peers they do not fully
+trust, which includes every `provider/websocket` server.**
+
+A V1 update whose delete set contains a range of length 0 deleted the whole
+item at that clock. Any connected peer could send a 6-byte update that wiped
+text or array content another client wrote, and Yjs peers, which delete
+nothing for such a range, diverged from ygo. Zero-length ranges are now
+ignored, matching Yjs. Converting such an update to V2 with `UpdateV1ToV2`
+also produced an update that failed to decode; the V2 encoder now drops these
+ranges, since they delete nothing. No API or wire format changes.
+
+**Who is affected: servers that set `HocuspocusFraming` for
+`@hocuspocus/provider` clients.** Connections on plain y-websocket framing get
+no `SyncStatus`. On either framing, a partly applied update now reaches the
+room's other peers (below).
+
+`@hocuspocus/provider` counts the edits it has sent and lowers the count only
+when the server answers one with a `SyncStatus` (tag 8) message, which
+`@hocuspocus/server` sends after every SyncStep2 or Update. ygo defined the tag
+but never sent it, so against ygo the provider's `hasUnsyncedChanges` stayed
+true for as long as the connection lived, and an editor could never tell its
+edits had reached the server.
+
+With `HocuspocusFraming` set, ygo now answers every SyncStep2 or Update, under
+Sync (tag 0) or SyncReply (tag 4), with exactly one `SyncStatus`, in the order
+the frames arrived, so a client can pair each answer with the frame it sent:
+
+| The client sends | The room | `SyncStatus` |
+|---|---|---|
+| a SyncStep2 or Update | applies it | 1 |
+| a SyncStep2 or Update | does not fully apply it (it overflows `MaxPendingItems`, say) | 0 |
+| an Update, read-only | does not take it | 0 |
+| a SyncStep2, read-only | already holds everything in it | 1 |
+| a SyncStep2, read-only | lacks something in it, and does not take it | 0 |
+| a sync frame that does not decode | closes the connection with 1002 | none |
+
+Three answers differ from `@hocuspocus/server` 2.15.3, on purpose:
+
+- **An update the room does not fully apply.** `@hocuspocus/server` answers 1
+  there: Yjs has no cap on pending structs, so it parks an update that
+  overflows `MaxPendingItems`, and y-protocols swallows any error from an
+  update that does not decode. An answer of 1 tells the client the room holds
+  an edit it does not. ygo answers 0 and keeps the connection, so the client
+  keeps the edit. An unrelated update on the same connection is answered 1.
+  The client's own next edits come after the part the room never took, so
+  the room parks them waiting for it: each is answered 1 while it fits under
+  the cap, as any update that parks is, and 0 once the cap is full. The room
+  shows none of them until the part it lacks arrives.
+- **A sync message that does not decode** (its sub-type is unknown or
+  missing, or its payload is cut short). On a read-write connection,
+  `@hocuspocus/server` answers a SyncStep2 or Update whose payload is cut short
+  with 1 and keeps the connection, because y-protocols' `readSyncStep2` catches
+  the read error along with the apply error. Other such messages get 0 (a
+  read-only Update) or a 4403 close (an unknown or missing sub-type, a SyncStep1,
+  a read-only SyncStep2). ygo sends no `SyncStatus` for any of them and closes
+  with 1002 (protocol error): an answer of 1 would acknowledge an edit the room
+  never saw, and 4403 would strand the provider. From the moment ygo queues
+  that close, it handles no later frame from the connection, including frames
+  already received.
+- **A read-only SyncStep2 whose update does not decode.** `@hocuspocus/server`
+  closes the connection with 4403, because its `snapshotContainsUpdate` check
+  throws. ygo answers 0 and keeps the connection: the room does not hold the
+  update, and 4403 would strand the provider.
+
+`crdt.SnapshotContainsUpdateV1` is new: it reports whether a snapshot already
+holds everything a V1 update carries, as Yjs `snapshotContainsUpdate` does.
+`crdt.DocContainsUpdateV1` is new too: the same check against a live document,
+which decodes the update first, takes only the document's read lock, and
+checks the update's deletion ranges against the store in one forward pass per
+client. The read-only SyncStep2 answer uses it, so the answer to a viewer's
+SyncStep2 no longer takes the room's exclusive lock.
+
+**The part of a partly applied update now reaches the other peers.** ygo
+integrates an update item by item, so one that overflows `MaxPendingItems` can
+leave part of itself in the room. The server used to broadcast nothing for
+such an update; it now broadcasts exactly the part that integrated, on either
+framing. `crdt.ApplyUpdateV1Landed` is new: it applies an update as
+`ApplyUpdateV1` does and, when the apply fails, returns that part as a V1
+update.
+
+**Closing a connection now stops its input.** Once the server queues a close
+for a connection (the 1002 above, or 4401 after a failed in-band auth), the
+read loop handles nothing more from it, as it already did after a
+context-cause close.
+
+**Who is affected: servers that want to look at a read-write peer's update
+before it applies** — a per-document size bound, schema validation, write
+moderation — or that want a lock of their own held across the apply.
+
+`Server.OnPeerUpdate`, if set, runs in place of the room's own apply of a
+read-write peer's SyncStep2 or Update (Sync/SyncReply, tags 0/4). It is handed
+the room name, its document, the update's V1 bytes and the transaction origin,
+and an `apply` function that applies the update exactly as the room does
+without a hook. A second call to `apply` returns `ErrPeerUpdateApplied`.
+`apply` must be called before the hook returns: a call after that applies
+nothing and returns `ErrPeerUpdateHookReturned`, since by then the peer has
+been answered and the update would reach no other peer.
+
+An update the hook refuses (it returns, or panics, without `apply` having
+applied it) is not broadcast, is answered `SyncStatus(0)` on a
+Hocuspocus-framed connection, and closes the peer after that answer:
+
+| The hook | Close |
+|---|---|
+| returns or wraps a `*PeerClose{Code, Reason}`, Code 1000 or 3000-4999 | Code and Reason, the reason cut to 123 bytes at a rune boundary |
+| returns a `*PeerClose` with any other code | 4205 "Reset Connection" |
+| returns any other error, or panics | 4205 "Reset Connection" |
+
+The close is needed because the client's later edits build on the refused
+one, so the room could not integrate them: without it they would park in the
+room, be answered `SyncStatus(1)` and reach the other peers, who would park
+them too. The client still holds the refused edit, so when it reconnects it
+sends it again, with any edit built on it, and the hook sees each of them
+again; an edit the hook applies that builds on a refused one parks in the
+room. `@hocuspocus/provider` 2.x reconnects at once after a 4205 close, so a
+hook that keeps refusing a 2.x client keeps closing it; a `*PeerClose` with
+4401 stops it reconnecting. 4.x waits its configured `delay` first. Plain
+y-websocket connections are closed the same way.
+
+When the hook calls `apply` and the room itself does not take the update (it
+overflows `MaxPendingItems`, say), the peer is answered as without a hook and
+keeps the connection, unless the hook returns a `*PeerClose`. An update
+`apply` applied is broadcast and answered `SyncStatus(1)` whatever the hook
+returns afterward. Read-only peers never reach the hook, as before. Nil, the
+default, leaves every peer's update applied exactly as it was.
+
+This is the counterpart of `@hocuspocus/server`'s `beforeHandleMessage`
+(`packages/server/src/Connection.ts`), which runs before the message
+handler's own apply and closes the connection on a rejection with the error's
+code and reason, or with `ResetConnection` (4205) when it has none.
+
+## v1.53.1
+
+**Who is affected: servers that set `RoomIdleTimeout` and write to rooms with
+`Apply`, or run a cluster relay.** With `RoomIdleTimeout` at zero (the
+default), nothing changes.
+
+With `RoomIdleTimeout` set, the background sweeper evicts an empty room once it
+has been idle that long, but it only considers rooms carrying an idle stamp,
+and only the last peer leaving set one. `Apply` and the relay's `Inject` clear
+the stamp while they run and never set it again. So a room that only `Apply`
+wrote to, or that a relay delivery created on a node where no peer had joined
+it, stayed in memory until the process exited, and `MaxResidentRooms` did not
+count it. Worse, a single `Apply` on a room whose last peer had already left
+wiped that room's stamp, so a server that answers reads or writes through
+`Apply` kept every room it ever touched.
+
+`Apply` and `Inject` now stamp the room idle when they return — on success, on
+`ErrNoChanges`, on any other error and when `fn` panics — if no peer is
+connected. The sweeper then evicts the room `RoomIdleTimeout` after the last
+call, flushing it durably first as it does for any idle room, and
+`MaxResidentRooms` counts it. A room is never evicted while a call on it is
+still running, and a peer that joins clears the stamp as before. No API or
+wire format changes. Without a persistence adapter an evicted room's state is
+discarded, so a server that keeps state in memory through `Apply` alone should
+configure persistence or leave `RoomIdleTimeout` at zero.
+
+## v1.53.0
+
+**Who is affected:** anyone building the iOS or Android bindings with
+`gomobile bind`. Server and library users see no change.
+
+**The Android bindings build again.** Following the README's
+`gomobile bind -target=android` failed twice over: current `gomobile` refuses
+to run unless `golang.org/x/mobile` is in the module's dependencies, and once
+that was added, the generated JNI code did not compile because
+`SyncClient.SetOnStatus`'s parameter name clashed with a name gobind uses
+internally. The parameter is renamed, which changes nothing for callers.
+
+**`mobile/` is now a separate Go module.** `golang.org/x/mobile` requires
+Go 1.26, and putting it in the root module would have forced every user of
+ygo onto Go 1.26. Instead `mobile/` has its own `go.mod`, which pins the
+`gomobile` and `gobind` tools and builds against your checkout. The build
+commands now run from inside `mobile/`:
+
+```sh
+cd mobile
+go install tool
+gomobile bind -target=ios .
+gomobile bind -target=android -androidapi 21 .
+```
+
+The root module still requires only Go 1.23, with the same dependencies.
+
+**This is a minor release because a package moved.** The root module no longer
+contains `github.com/reearth/ygo/mobile`. Go code that imported it directly,
+rather than binding it, must now require the new module, which needs Go 1.26:
+
+```sh
+go get github.com/reearth/ygo/mobile@v1.53.0
+```
+
+CI now runs a real Android bind on every pull request, so this cannot
+silently break again. Closes #315.
+
+## v1.52.0
+
+**Who is affected: nobody, unless you choose to be.** If your server never
+cancels a request context with a cause of its own, nothing changes.
+
+**What is new.** A server that embeds `provider/websocket` can now end a single
+peer's session with an application close code. Cancel that peer's request
+context with `context.WithCancelCause`, passing a cause that implements
+`CloseCode() (int, string)`. The peer then receives a close frame with that code
+and reason instead of the connection simply dropping.
+
+This is for cases where the client needs to know *why* it was disconnected —
+for example, a user whose access was revoked while their document was open.
+Without a close code, the client sees an abnormal closure (1006), which looks
+like a network failure, so it reconnects. With one (say 4001, "session
+revoked"), the client can stop and tell the user what happened.
+
+The cause may be wrapped, as in `fmt.Errorf("revoking %s: %w", user, cause)`.
+Only codes 1000 and 3000–4999 are sent, since a client rejects the others as a
+protocol error. The reason is truncated to 123 bytes, the most a close frame can
+carry, and invalid UTF-8 is dropped from it. From the cancel on, the server
+ignores everything the peer sends, so a revoked client cannot keep editing by
+not reading its socket; the close frame waits at most one second.
+
+**What stays the same.** A context cancelled with any other cause, with no
+cause, or with a code that cannot be sent closes the socket exactly as before,
+with no close frame. No exported API was added. Closes #264.
+
+## v1.51.13
+
+**Who is affected:** servers that apply updates from peers they do not trust,
+and code that deletes nested shared types or reads documents with `ToJSON`,
+`ToSlice`, `Entries` or `ToXML`.
+
+**A very deep document can no longer crash the process.** Deleting a nested
+shared type, or reading a document as JSON or XML, used one goroutine stack
+frame per nesting level. A peer could build a document millions of levels deep
+through many small updates, and deleting or reading it then ended the whole
+process, every room on a server included, with a fatal stack overflow that
+`recover` cannot catch. Building such a document takes tens of megabytes of
+updates and gigabytes of heap at Go's default stack limit. These operations no
+longer grow the goroutine stack with depth, and give the same results in the
+same order.
+
+**`ToJSON` is faster and holds the document lock for less time.**
+`YArray.ToJSON` and `YMap.ToJSON` write JSON directly instead of building
+intermediate slices and maps. They copy values out under the read lock and
+format them after releasing it, so concurrent writers wait less than before:
+52–76% less lock time on 10,000-element containers. Output bytes are
+unchanged.
+
+**Upgrading.** No API change. Thanks to @sjawhar for the fix.
+
+## v1.51.12
+
+**Overlapping updates no longer duplicate content.** When out-of-order V1/V2
+updates partially overlap a pending text or array range, the retry now skips
+its already received prefix and inserts only the new suffix. This also applies
+to orphaned ranges after container garbage collection, preserving correct clocks
+across checkpoint restore so later updates are not silently skipped.
+
+**Large dependency queues restore faster.** The V1/V2 within-update resolver
+processes producers before their dependents and completes contiguous client tails
+before returning to consumers. This accelerates reverse client chains, including
+updates with multiple structs per client, without leaving ready tails for costly
+later insertion. The same range index tracks prefix coverage, preventing shorter
+overlapping copies from hiding a producer and forcing repeated retries.
+
+Small queues and queues making no progress avoid the dependency index. Complex
+queues use temporary memory proportional to their size; remaining unresolved
+items retain the fixed-point fallback and the configured persistent pending limit.
+The public API and update encodings remain compatible.
+
+**Documents several people typed into load, merge and catch up in
+milliseconds.** When peers take turns editing one text, each peer's structs
+depend on the others', and loading the document, merging its updates or
+receiving them out of order used to take seconds once it grew to tens of
+thousands of edits. For five peers and 20,000 turns:
+
+| | before | after |
+|---|---:|---:|
+| load the full state | ~200 ms | ~8 ms |
+| `MergeUpdatesV1` of the state and 500 updates | ~1.8 s | ~4 ms |
+| apply the 20,000 updates newest first | ~3.1 s | ~12 ms |
+
+A blocked struct now waits for the one clock it is missing instead of being
+retried after every other struct, and merges infer each struct's parent by
+following its origin chain once. Documents end up exactly as before, and as
+in Yjs. Thanks to @melodysdreamj for the report and the proposed approach
+(#311).
+
+## v1.51.11
+
+**Who is affected:** anyone reading ygo's record of live and deleted items
+(`InsertSetFromDoc`, the delete set) after concurrent edits. `ToJSON` and
+`ToXML` already matched Yjs.
+
+**What changed.** When one peer deletes a nested type while another is still
+writing into it, Yjs discards the late write. ygo kept it as a live item that
+nothing could reach. It now discards it too, in V1 and V2, whether or not the
+deleted container has been garbage collected. With garbage collection on (the
+default), the discarded content is also no longer included when the document
+is encoded.
+
+**Do I need to do anything?** No. Documents saved by earlier versions load as
+before.
+
+## v1.51.10
+
+**Crafted V2 updates can no longer pin a CPU core.** This affects servers
+on v1.51.8 or v1.51.9 that apply V2 updates from untrusted peers. v1.51.8 added
+a scan of an update's group headers before decoding. For JSON content in a V2
+update, the scan did work proportional to the item's declared length, up to
+about a million steps per item, without reading any input. An update of a few
+dozen bytes could keep a core busy for seconds, and a crafted one for much
+longer, before being rejected. The scan now skips that content in constant
+time.
+
+**Who is affected: anyone who stores rooms with `persistence.MemoryPersistence`,
+`persistence.FilePersistence` or `persistence/sqlite` (for example through
+`NewServerWithPersistence(persistence.NewLegacyAdapter(...))`), and anyone who
+calls `Server.BroadcastUpdate` or runs a cluster relay.** Custom persistence
+adapters are not changed.
+
+**Large edits are stored, and so is everything after them.** These
+stores check each update before writing it by decoding it on its own, and that
+check held at most 100,000 structs waiting for state it did not have. Decoded
+on its own, an update from a client whose earlier edits are already stored is
+missing everything it builds on, so all of its structs wait. Any such update
+of more than 100,000 structs, or a batch of smaller ones the server coalesced
+past that count, was refused with `crdt: invalid update` although the room had
+applied it. With the default write coalescing, the refused batch stayed queued
+and each later edit joined it, so nothing more in that room was stored: the
+room stayed in memory after its last peer left, and every edit since the
+refused one was lost when it closed. The check now has no such limit. Updates
+that do not decode are still refused.
+
+**Large relayed updates reach every peer.** `BroadcastUpdate` ran the same
+check, so it refused such an update with `ErrInvalidUpdate` after the room had
+applied it, and a clustered node that received one from another node applied
+it to its room but never sent it to its own peers. It now uses the stores'
+check. `MaxPendingItems` still caps each room's document.
+
+**Custom adapters.** A `VersionedPersistence` that checks updates by applying
+them to a bare `crdt.New()` refuses the same updates; the `AppendUpdate` godoc
+shows how to build the scratch document instead. No API or wire format
+changes.
+
+## v1.51.9
+
+**Map updates avoid unrelated-key conflict scans.** New keys and replacements
+immediately after their current winner bypass the scan; concurrent writes
+resolve against the same key. XML attributes and child elements use separate
+conflict orders, preserving child order regardless of update delivery order.
+The public API and wire format are unchanged.
+
+## v1.51.8
+
+**Who is affected:** servers that apply updates from untrusted peers. Updates
+encoded by yjs or ygo are unaffected by the behaviour change below.
+
+**Repeated client groups now behave like yjs.** An update can carry more than
+one wire group for the same client, although no standard encoder produces
+one. ygo used to integrate every such group, and overlapping groups put
+duplicate structs in the document, showed repeated text and moved the state
+vector backwards, without an error. ygo now keeps only the last group for each
+client and drops the earlier ones, exactly as yjs does, so both reach the same
+document. Content that appears only in an earlier group for a client is no
+longer applied. `MergeUpdates`, `DiffUpdate` and `EncodeStateVectorFromUpdate`
+follow the same rule, so they agree with applying the update. (#305, #308)
+
+**Crafted incomplete updates are cheap to reject again.** Since v1.51.7 the
+pending-limit preflight kept a full decoder copy for each blocked wire group
+when the missing dependency was present in the update but could never resolve,
+for example in a dependency cycle. Such an update could allocate dozens of
+times its own size before being rejected. Preflight now keeps only a compact
+record per blocked group, so rejection costs at most about 11 times the
+update's size, and updates that can resolve are still accepted. (#306)
+
+**Upgrading.** No API change.
+
+## v1.51.7
+
+**Who is affected:** servers that store or exchange large full-document updates,
+such as checkpoints from documents with many clients, where structs refer to
+other structs later in the same update.
+
+**Complete checkpoints no longer fail the pending limit.** ygo parked any
+struct whose dependency had not been integrated yet, and counted it against
+the limit on pending structs. A complete but large checkpoint could therefore
+be rejected, so the document could not be loaded from it. ygo now resolves
+dependencies inside the update first; only structs that are still missing
+afterwards count against the limit. If an update is rejected, none of its structs are added to
+the pending queue, but changes already applied before the rejection stay.
+Incomplete or crafted updates are still rejected quickly and with little
+memory. The pending limit, wire format and public API are unchanged. Thanks
+to @kovaa-dev.
+
+## v1.51.6
+
+**Replacing a map value no longer scans unrelated keys.** Direct replacements
+skip the shared-list scan when placed immediately after the key's previous
+rightmost value. Concurrent and non-adjacent replacements retain conflict
+resolution.
+
+## v1.51.5
+
+**Who is affected:** documents with long editing histories where a transaction
+deletes many separate ranges, for example clearing scattered text or many
+array items at once.
+
+**Faster cleanup after deletes.** After each transaction ygo garbage-collects
+the content it deleted. For every deleted range it used to scan the client's
+history from the beginning; it now jumps straight to the right place. A pass
+over 50,000 structs with sparse deletions went from about 212 ms to under a
+millisecond. Nothing else changes. Thanks to @kovaa-dev for the fix.
+
+**Upgrading.** No API change.
+
+## v1.51.4
+
+**Who is affected:** anyone using rich text (`YText` with formatting), embeds,
+or `ApplyDelta`, especially alongside yjs clients.
+
+**Formatting now behaves like yjs.** Inserting text or an embed with attributes
+inside formatted text used to keep the surrounding formatting too; it now gets
+exactly the attributes you pass, as in yjs. `Insert` with no attributes still
+continues the formatting around it. `ApplyDelta` follows the delta exactly.
+
+**Stale formatting is cleaned up after remote deletes.** When a collaborator
+deleted all the text a format covered, ygo kept the leftover markers, so text
+typed there later came out bold or italic unexpectedly. It now removes them the
+way yjs does.
+
+**What you might notice:**
+
+- After a remote update to formatted text, you may see a second, local update
+  and observer round with a nil origin: that is the cleanup, and it is broadcast
+  like any edit. The default `UndoManager` records it, as yjs does.
+- Servers applying many remote formatting edits to very large documents do more
+  work per update (a walk of the text, as yjs does). Plain text is unaffected.
+
+**Upgrading.** No API change.
+
+## v1.51.3
+
+**Who is affected:** anyone whose documents get concurrent text inserts, once
+a peer receives several of one client's inserts in a single apply: a late
+joiner's sync step 2, an offline client catching up, a server loading a stored
+state. Any state that peer then encodes (a sync step 2 it answers, a compacted
+log, `RunGC` followed by an encode) passes the problem to every peer that
+loads it.
+
+**Concurrent inserts could end up in different places on different peers.**
+Applying an update merged adjacent items from one client into a single item
+whenever their clocks were contiguous and nothing sat between them. Yjs merges
+two items only when the right one was inserted directly after the left one and
+both were inserted toward the same right neighbour (their right origin),
+because the merged item keeps only the left item's origins. ygo did not check
+the right origins. The peer that merged them then placed the next concurrent
+insert inside that run differently from the peers that had received the items
+one at a time, and any state it encoded gave the right item's characters a
+right origin they never had, so ygo and Yjs alike decoded them elsewhere.
+`RunGC`'s tombstone merge had the same gap and could move live text whose
+origin was inside the second tombstone.
+
+Both merges now require the right item's origin to be the left item's last
+character and the two right origins to be equal, as `Item.mergeWith` does.
+Items that do not qualify stay separate, so such a document keeps a few more
+items than before.
+
+**Upgrading.** No API or wire format change. A state that an earlier version
+already encoded or compacted keeps its merged items and their wrong right
+origins: this release stops new ones from being written but does not repair
+stored ones.
 
 ## v1.51.2
 

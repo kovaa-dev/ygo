@@ -2,11 +2,14 @@ package crdt
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
+	"strconv"
 
 	"github.com/reearth/ygo/encoding"
 )
@@ -43,10 +46,13 @@ var ErrInvalidUpdate = errors.New("crdt: invalid update")
 func EncodeStateAsUpdateV1(doc *Doc, sv StateVector) []byte {
 	doc.mu.Lock()
 	defer doc.mu.Unlock()
-	return withParked(doc, sv, encodeV1Locked(doc, sv), encodeStructStoreV1, MergeUpdatesV1)
+	return withParked(doc, sv, encodeV1Locked(doc, sv, buildDeleteSet(doc.store)), encodeStructStoreV1, MergeUpdatesV1)
 }
 
 // ApplyUpdateV1 decodes and integrates a V1 binary update into doc.
+// When it changes formatted text, a local transaction with a nil origin may
+// follow it, once its observers have fired, to clean up the format markers it
+// left redundant, as in Yjs, with its own update and observer callbacks.
 func ApplyUpdateV1(doc *Doc, update []byte, origin any) error {
 	var applyErr error
 	doc.Transact(func(txn *Transaction) {
@@ -54,6 +60,68 @@ func ApplyUpdateV1(doc *Doc, update []byte, origin any) error {
 		applyErr = applyV1Txn(txn, update)
 	}, origin)
 	return applyErr
+}
+
+// ApplyUpdateV1Landed is ApplyUpdateV1 for a caller that must forward what
+// a failed apply left behind. ApplyUpdateV1 integrates an update item by item,
+// so one it rejects (an update that overflows the pending cap, say) can leave
+// part of itself in doc. When the apply fails, landed is a V1 update of exactly
+// what this call integrated: the structs it added to doc's store and the
+// deletions it made, not structs still parked, nor the rest of the document.
+// landed is nil when the apply succeeds or when nothing integrated.
+func ApplyUpdateV1Landed(doc *Doc, update []byte, origin any) (landed []byte, err error) {
+	landed, _, err = ApplyUpdateV1Held(doc, update, origin)
+	return landed, err
+}
+
+// ApplyUpdateV1Held is ApplyUpdateV1Landed that also reports whether doc
+// already held all of update, so the apply changed and parked nothing and a
+// peer that holds the same document needs none of it. It decides under the
+// lock the apply holds, so a concurrent apply cannot change the answer.
+func ApplyUpdateV1Held(doc *Doc, update []byte, origin any) (landed []byte, held bool, err error) {
+	var failed *[]byte
+	doc.Transact(func(txn *Transaction) {
+		txn.Local = false // Yjs readUpdate: transact(..., local=false)
+		if err = applyV1Txn(txn, update); err != nil {
+			// Encoded at commit, after the GC, as OnUpdate's update is. Only a
+			// failed apply allocates the slot, so a successful one stays free.
+			failed = new([]byte)
+			txn.landed = failed
+		} else if !txn.changesDoc() {
+			// An apply that changed nothing either held all of update or parked part of it.
+			if structs, ds, decodeErr := decodeStructsV1(newScratchDoc(), update); decodeErr == nil {
+				held = storeContains(txn.doc.store, structs, ds)
+			}
+		}
+	}, origin)
+	if failed != nil {
+		landed = *failed
+	}
+	return landed, held, err
+}
+
+// encodeTxnV1Locked encodes the structs txn has added to the store so far and
+// the deletions it has made, or returns nil when there are none. Each client's
+// new structs are found by binary search from txn.beforeState, so the cost is
+// proportional to the clients in the store plus what txn added. Called with
+// the document lock held.
+func encodeTxnV1Locked(txn *Transaction) []byte {
+	store := txn.doc.store
+	perClient := make(map[ClientID][]*Item)
+	for client, items := range store.clients {
+		from := txn.beforeState.Clock(client)
+		i := sort.Search(len(items), func(i int) bool {
+			return items[i].ID.Clock+uint64(items[i].Content.Len()) > from
+		})
+		if i < len(items) {
+			perClient[client] = items[i:]
+		}
+	}
+	ds := cloneDeleteSet(txn.deleteSet)
+	if len(perClient) == 0 && len(ds.clients) == 0 {
+		return nil
+	}
+	return encodeStructStoreV1(perClient, ds, txn.beforeState, store)
 }
 
 // EncodeStateAsUpdateV2 encodes the document state using the Yjs V2
@@ -95,6 +163,9 @@ func withParked(doc *Doc, sv StateVector, state []byte,
 }
 
 // ApplyUpdateV2 decodes and integrates a Yjs V2 binary update into doc.
+// When it changes formatted text, a local transaction with a nil origin may
+// follow it, once its observers have fired, to clean up the format markers it
+// left redundant, as in Yjs, with its own update and observer callbacks.
 func ApplyUpdateV2(doc *Doc, update []byte, origin any) error {
 	var applyErr error
 	doc.Transact(func(txn *Transaction) {
@@ -174,7 +245,9 @@ func DecodeStateVectorV1(data []byte) (StateVector, error) {
 
 // ── V1 encoding ───────────────────────────────────────────────────────────────
 
-func encodeV1Locked(doc *Doc, sv StateVector) []byte {
+// encodeV1Locked encodes the structs of doc newer than sv, and ds, as a V1
+// update. Called with the document lock held.
+func encodeV1Locked(doc *Doc, sv StateVector, ds DeleteSet) []byte {
 	type clientGroup struct {
 		client     ClientID
 		items      []*Item
@@ -184,18 +257,17 @@ func encodeV1Locked(doc *Doc, sv StateVector) []byte {
 	var groups []clientGroup
 	for client, items := range doc.store.clients {
 		svClock := sv.Clock(client)
-		// Client structs are ordered by clock; the requested update is a suffix.
-		index := sort.Search(len(items), func(i int) bool {
+		// A client's items are clock-sorted and disjoint, so the ones the peer
+		// lacks are a suffix, found by binary search as Yjs writeStructs does.
+		relevant := items[sort.Search(len(items), func(i int) bool {
 			return items[i].ID.Clock+uint64(items[i].Content.Len()) > svClock
-		})
-		relevant := items[index:]
+		}):]
 		if len(relevant) > 0 {
 			groups = append(groups, clientGroup{client, relevant, svClock})
 		}
 	}
-	sort.Slice(groups, func(i, j int) bool { return groups[i].client < groups[j].client })
-
-	deleteSet := buildDeleteSet(doc.store)
+	// Yjs writes clients in descending order.
+	sort.Slice(groups, func(i, j int) bool { return groups[i].client > groups[j].client })
 
 	return encoding.EncodeBytes(func(enc *encoding.Encoder) {
 		enc.WriteVarUint(uint64(len(groups)))
@@ -211,7 +283,7 @@ func encodeV1Locked(doc *Doc, sv StateVector) []byte {
 				encodeItem(enc, item, offset, doc.store)
 			}
 		}
-		encodeDeleteSet(enc, deleteSet)
+		encodeDeleteSet(enc, ds)
 	})
 }
 
@@ -225,6 +297,21 @@ func encodeV1Locked(doc *Doc, sv StateVector) []byte {
 // corruption).
 func (item *Item) isGCOrphan() bool {
 	return item.Parent == nil && item.Origin == nil && item.OriginRight == nil && item.parentID == nil
+}
+
+// markGCOrphan turns an item whose parent cannot be resolved into the GC struct
+// Yjs integrates it as: deleted, length-only content, and no parent or origins.
+// It then encodes as a GC struct, and nothing can resolve a parent through it,
+// so children that arrive later are orphaned too instead of integrating into a
+// detached type.
+func (item *Item) markGCOrphan() {
+	item.Deleted = true
+	item.Content = NewContentDeleted(item.Content.Len())
+	item.Parent = nil
+	item.ParentSub = nil
+	item.parentID = nil
+	item.Origin = nil
+	item.OriginRight = nil
 }
 
 func encodeItem(enc *encoding.Encoder, item *Item, offset int, store *StructStore) {
@@ -476,17 +563,26 @@ func typeClassOf(ct *ContentType) (byte, string) {
 	}
 }
 
+// A client's items are sorted by clock and do not overlap, so extending the
+// last range with each adjacent deleted item gives sorted, compacted ranges
+// in one pass, as Yjs's createDeleteSetFromStructStore does.
 func buildDeleteSet(store *StructStore) DeleteSet {
 	ds := newDeleteSet()
-	for _, items := range store.clients {
+	for client, items := range store.clients {
+		var ranges []DeleteRange
 		for _, item := range items {
-			if item.Deleted {
-				ds.add(item.ID, item.Content.Len())
+			if !item.Deleted {
+				continue
+			}
+			if last := len(ranges) - 1; last >= 0 && ranges[last].Clock+ranges[last].Len == item.ID.Clock {
+				ranges[last].Len += uint64(item.Content.Len())
+			} else {
+				ranges = append(ranges, DeleteRange{Clock: item.ID.Clock, Len: uint64(item.Content.Len())})
 			}
 		}
-	}
-	for client := range ds.clients {
-		ds.sortAndCompact(client)
+		if len(ranges) > 0 {
+			ds.clients[client] = ranges
+		}
 	}
 	return ds
 }
@@ -496,7 +592,9 @@ func encodeDeleteSet(enc *encoding.Encoder, ds DeleteSet) {
 	for c := range ds.clients {
 		clients = append(clients, c)
 	}
-	sort.Slice(clients, func(i, j int) bool { return clients[i] < clients[j] })
+	// Yjs writes delete set clients in descending order, and applies a delete
+	// set in its encoded order.
+	slices.SortFunc(clients, func(a, b ClientID) int { return cmp.Compare(b, a) })
 	enc.WriteVarUint(uint64(len(clients)))
 	for _, c := range clients {
 		ranges := ds.clients[c]
@@ -585,10 +683,21 @@ func applyV1Txn(txn *Transaction, update []byte) (retErr error) {
 //	(e) collects items whose parent is unresolved-but-might-be-in-this-update
 //	    into the returned slice for the within-update retry pass.
 //
-// numClients is the count parsed from the header.
+// Groups that a later group for the same client supersedes are decoded and
+// dropped (yjs parity). numClients is the count parsed from the header.
 func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numClients uint64, update []byte) ([]*Item, error) {
 	var pending []*Item
 	budget := newPendingBudget(txn.doc, sv, update, false, txn.budget)
+	var superseded groupSet
+	if numClients > 1 {
+		// Fail before integrating anything: a later malformed group must not
+		// leave earlier, superseded groups applied.
+		var err error
+		if superseded, err = scanSupersededGroups(update, nil, encoding.Decoder{}, txn.budget); err != nil {
+			return nil, err
+		}
+	}
+	budget.setSuperseded(superseded)
 
 	totalStructs := uint64(0)
 	for i := uint64(0); i < numClients; i++ {
@@ -614,6 +723,7 @@ func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numC
 		}
 
 		existingEnd := sv.Clock(client)
+		drop := superseded.has(i)
 
 		for j := uint64(0); j < numStructs; j++ {
 			if !txn.work(1) || !txn.allocate(512) {
@@ -622,6 +732,9 @@ func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numC
 			item, err := decodeItem(dec, txn.doc, client, clock)
 			if err != nil {
 				return nil, err
+			}
+			if drop {
+				continue
 			}
 
 			// Skip structs (tag 10) mark clocks the sender withheld, so the
@@ -719,10 +832,13 @@ func decodeAndPark(txn *Transaction, dec *encoding.Decoder, sv StateVector, numC
 	return pending, nil
 }
 
-// resolveWithinUpdatePending retries deferred items within this update. Large
-// queues first try one ordinary pass, then integrate in-message producers before
-// their dependents. Small queues and unresolved leftovers use fixed-point retries.
-// Survivors are parked within the existing cross-update pending limit.
+// resolveWithinUpdatePending retries items deferred during decoding until
+// no more dependencies resolve. tryIntegrate also stores genuine GC orphans
+// without attaching them to a root, and respects same-client clock gaps.
+// Survivors are parked in store.pending within the cross-update limit.
+// Preflight bounds unresolved items before decoding an oversized blocked tail;
+// integration retries deferred items until no further progress is possible.
+// Returns ErrInvalidUpdate (wrapped) if the pending queue cap is exceeded.
 func resolveWithinUpdatePending(txn *Transaction, pending []*Item) error {
 	if len(pending) >= pendingScheduleThreshold {
 		before := len(pending)
@@ -733,6 +849,9 @@ func resolveWithinUpdatePending(txn *Transaction, pending []*Item) error {
 	}
 	if len(pending) >= pendingScheduleThreshold {
 		pending = resolvePendingDependencies(txn, pending)
+	}
+	if len(pending) >= pendingScheduleThreshold {
+		pending = resolvePendingWaiters(txn, pending)
 	}
 	for len(pending) > 0 {
 		remaining := retryWithinUpdatePending(txn, pending)
@@ -758,10 +877,7 @@ func drainPending(txn *Transaction) {
 	// pendingDs may be drainable even if pending items aren't — integrated
 	// items from this update might be targets of previously-parked deletes.
 	if len(txn.doc.store.pendingDs.clients) > 0 {
-		pending := txn.doc.store.pendingDs
-		txn.doc.store.pendingDs = newDeleteSet()
-		stillUnresolvable := pending.applyToPartial(txn)
-		txn.doc.store.pendingDs = stillUnresolvable
+		retryPendingDs(txn)
 	}
 
 	// Drain pending items whose dependencies have been satisfied by
@@ -778,44 +894,25 @@ func drainPending(txn *Transaction) {
 		items := txn.doc.store.pending.items
 		txn.doc.store.pending = nil
 
-		var stillPending []*Item
-		stillMissing := make(StateVector)
-		progressed := false
-
 		// Process items with panic-safety: if tryIntegrate panics, re-park
-		// unprocessed items and stillPending back into store.pending so a
-		// subsequent ApplyUpdate can retry them. The outer applyV1Txn recover
-		// (v1.1.1) then converts the panic to an error for the caller.
-		idx := 0
+		// every item not yet integrated so a subsequent ApplyUpdate can retry
+		// them. The outer applyV1Txn recover (v1.1.1) then converts the panic
+		// to an error for the caller.
+		txn.budget.mustAllocate(uint64(len(items))*96 + 128)
+		done := make([]bool, len(items))
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					// Restore: anything already re-parked + the unprocessed tail.
-					restore := append(stillPending, items[idx:]...)
-					if len(restore) > 0 {
-						txn.doc.store.pending = &pendingUpdate{items: restore, missing: stillMissing}
+					if restore, missing := unresolvedPending(txn.doc.store, items, done); len(restore) > 0 {
+						txn.doc.store.pending = &pendingUpdate{items: restore, missing: missing}
 					}
 					panic(r) // re-raise for outer recover
 				}
 			}()
-			for idx = 0; idx < len(items); idx++ {
-				if !txn.work(1) {
-					return
-				}
-				item := items[idx]
-				if tryIntegrate(txn, item) {
-					progressed = true
-				} else {
-					stillPending = append(stillPending, item)
-					if client, parkedAt, isFuture := itemFutureDep(item, txn.doc.store); isFuture {
-						mergePendingMissing(stillMissing, client, parkedAt)
-					} else if item.ID.Clock > txn.doc.store.NextClock(item.ID.Client) {
-						// Same-client gap still blocks it.
-						mergePendingMissing(stillMissing, item.ID.Client, txn.doc.store.NextClock(item.ID.Client))
-					}
-				}
-			}
+			integratePending(txn, items, done)
 		}()
+		stillPending, stillMissing := unresolvedPending(txn.doc.store, items, done)
+		progressed := len(stillPending) < len(items)
 
 		if len(stillPending) > 0 {
 			txn.doc.store.pending = &pendingUpdate{items: stillPending, missing: stillMissing}
@@ -823,16 +920,33 @@ func drainPending(txn *Transaction) {
 		// Retry pendingDs — freshly-integrated items may now be targets
 		// of previously-parked delete entries.
 		if progressed && len(txn.doc.store.pendingDs.clients) > 0 {
-			pending := txn.doc.store.pendingDs
-			txn.doc.store.pendingDs = newDeleteSet()
-			stillUnresolvable := pending.applyToPartial(txn)
-			txn.doc.store.pendingDs = stillUnresolvable
+			retryPendingDs(txn)
 		}
 		if !progressed {
 			// No progress this pass — infinite-loop guard. Items remain parked.
 			break
 		}
 	}
+}
+
+// unresolvedPending returns the items not marked done, in queue order, with
+// the clocks that must advance before retrying them.
+func unresolvedPending(store *StructStore, items []*Item, done []bool) ([]*Item, StateVector) {
+	var remaining []*Item
+	missing := make(StateVector)
+	for i, item := range items {
+		if done[i] {
+			continue
+		}
+		remaining = append(remaining, item)
+		if client, parkedAt, isFuture := itemFutureDep(item, store); isFuture {
+			mergePendingMissing(missing, client, parkedAt)
+		} else if item.ID.Clock > store.NextClock(item.ID.Client) {
+			// Same-client gap still blocks it.
+			mergePendingMissing(missing, item.ID.Client, store.NextClock(item.ID.Client))
+		}
+	}
+	return remaining, missing
 }
 
 func decodeItem(dec *encoding.Decoder, doc *Doc, client ClientID, clock uint64) (*Item, error) {
@@ -929,9 +1043,9 @@ func decodeItem(dec *encoding.Decoder, doc *Doc, client ClientID, clock uint64) 
 			}
 			parentItem := doc.store.Find(ID{Client: ClientID(pc), Clock: pk})
 			if parentItem == nil {
-				// Container not integrated yet. EncodeStateAsUpdate sorts groups
-				// ascending by client, so a lower-clientID item written into a
-				// higher-clientID peer's nested type decodes before its parent.
+				// Container not integrated yet. EncodeStateAsUpdate writes groups
+				// descending by client, so a higher-clientID item written into a
+				// lower-clientID peer's nested type decodes before its parent.
 				// Defer instead of hard-failing (Yjs pendingStructs parity,
 				// review finding C-3): record the parent ID and let integration
 				// resolve it once the container arrives.
@@ -1238,7 +1352,7 @@ func decodeTypeContent(dec *encoding.Decoder, doc *Doc, typeClass byte) (*abstra
 }
 
 func decodeDeleteSet(dec *encoding.Decoder) (DeleteSet, error) {
-	ds := newDeleteSet()
+	ds := newOrderedDeleteSet()
 	n, err := dec.ReadVarUint()
 	if err != nil {
 		return ds, err
@@ -1271,6 +1385,9 @@ func decodeDeleteSet(dec *encoding.Decoder) (DeleteSet, error) {
 			if err := dec.ReserveValues(1); err != nil {
 				return ds, err
 			}
+			if _, seen := ds.clients[client]; !seen {
+				ds.order = append(ds.order, client) // Yjs applies a delete set in its encoded order
+			}
 			ds.clients[client] = append(ds.clients[client], DeleteRange{Clock: clock, Len: length})
 		}
 	}
@@ -1282,12 +1399,14 @@ func decodeDeleteSet(dec *encoding.Decoder) (DeleteSet, error) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+// clientsSorted returns m's clients in descending order, the order Yjs writes
+// a state vector in.
 func clientsSorted[T any](m map[ClientID]T) []ClientID {
 	out := make([]ClientID, 0, len(m))
 	for c := range m {
 		out = append(out, c)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	sort.Slice(out, func(i, j int) bool { return out[i] > out[j] })
 	return out
 }
 
@@ -1308,6 +1427,7 @@ func fmtValToJSON(v any) string {
 	if v == nil {
 		return "null"
 	}
+	v = binaryAsObject(v)
 	s, err := encodeJSONText(v)
 	if err != nil {
 		if s, err = encodeJSONText(nullNonFinite(v)); err != nil {
@@ -1315,6 +1435,41 @@ func fmtValToJSON(v any) string {
 		}
 	}
 	return s
+}
+
+// binaryAsObject rewrites every []byte in v as the index-keyed object
+// JSON.stringify makes of a Uint8Array, where encoding/json writes base64.
+// The keys are raw JSON in index order: encoding/json sorts a map's keys as
+// strings, which would put "10" before "2".
+func binaryAsObject(v any) any {
+	switch t := v.(type) {
+	case []byte:
+		var b []byte
+		b = append(b, '{')
+		for i, c := range t {
+			if i > 0 {
+				b = append(b, ',')
+			}
+			b = append(b, '"')
+			b = strconv.AppendInt(b, int64(i), 10)
+			b = append(b, '"', ':')
+			b = strconv.AppendUint(b, uint64(c), 10)
+		}
+		return json.RawMessage(append(b, '}'))
+	case []any:
+		out := make([]any, len(t))
+		for i, e := range t {
+			out[i] = binaryAsObject(e)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, e := range t {
+			out[k] = binaryAsObject(e)
+		}
+		return out
+	}
+	return v
 }
 
 func encodeJSONText(v any) (string, error) {
@@ -1422,6 +1577,17 @@ func jsonNumbers(v any) any {
 	return v
 }
 
+// appendTrimmed stores an item without integrating it, dropping the prefix the
+// store already has for its client. existingEnd must be at least the item's
+// clock.
+func appendTrimmed(store *StructStore, item *Item, existingEnd uint64) {
+	if offset := int(existingEnd - item.ID.Clock); offset > 0 {
+		item.ID.Clock += uint64(offset)
+		item.Content = item.Content.Splice(offset)
+	}
+	store.Append(item)
+}
+
 // tryIntegrate attempts to integrate item into the doc store. Returns
 // true on success (item is now integrated into the linked list, or
 // stored as an orphan when its parent is truly unresolvable). Returns
@@ -1434,16 +1600,22 @@ func jsonNumbers(v any) any {
 func tryIntegrate(txn *Transaction, item *Item) bool {
 	store := txn.doc.store
 
-	existingEnd := store.NextClock(item.ID.Client)
-
-	// Already fully integrated (arrived twice somehow): drop silently.
-	if item.ID.Clock+uint64(item.Content.Len()) <= existingEnd {
-		return true
+	// Read bounds directly in the retry hot path; missing clients need no
+	// call to the content-length clock helper.
+	existingEnd := uint64(0)
+	if items := store.clients[item.ID.Client]; len(items) > 0 {
+		last := items[len(items)-1]
+		existingEnd = last.ID.Clock + uint64(last.Content.Len())
 	}
 
-	// Same-client clock gap: still blocked.
+	// A same-client clock gap is blocked regardless of content length.
 	if item.ID.Clock > existingEnd {
 		return false
+	}
+
+	// Fully covered ranges need no further integration.
+	if item.ID.Clock+uint64(item.Content.Len()) <= existingEnd {
+		return true
 	}
 
 	// GC-orphan path (no parent, deleted): store without integration, trimmed
@@ -1457,11 +1629,7 @@ func tryIntegrate(txn *Transaction, item *Item) bool {
 	// contiguous per-client list. The guards above leave clock <= existingEnd
 	// here, so the offset is never negative.
 	if item.Parent == nil && item.Deleted {
-		if offset := int(existingEnd - item.ID.Clock); offset > 0 {
-			item.ID.Clock += uint64(offset)
-			item.Content = item.Content.Splice(offset)
-		}
-		store.Append(item)
+		appendTrimmed(store, item, existingEnd)
 		return true
 	}
 
@@ -1472,6 +1640,9 @@ func tryIntegrate(txn *Transaction, item *Item) bool {
 	// parent's itemMap. (#YMap-wire)
 	if item.Parent == nil {
 		if item.Origin != nil {
+			if len(store.clients[item.Origin.Client]) == 0 {
+				return false
+			}
 			if oi := store.Find(*item.Origin); oi != nil {
 				item.Parent = oi.Parent
 				if item.ParentSub == nil {
@@ -1482,6 +1653,9 @@ func tryIntegrate(txn *Transaction, item *Item) bool {
 			}
 		}
 		if item.Parent == nil && item.OriginRight != nil {
+			if len(store.clients[item.OriginRight.Client]) == 0 {
+				return false
+			}
 			if ori := store.Find(*item.OriginRight); ori != nil {
 				item.Parent = ori.Parent
 				if item.ParentSub == nil {
@@ -1496,6 +1670,9 @@ func tryIntegrate(txn *Transaction, item *Item) bool {
 		// clock, park (return false) rather than grafting onto an arbitrary map
 		// via the ParentSub fallback below.
 		if item.Parent == nil && item.parentID != nil {
+			if len(store.clients[item.parentID.Client]) == 0 {
+				return false
+			}
 			if pi := store.Find(*item.parentID); pi != nil {
 				if ct, ok := pi.Content.(*ContentType); ok {
 					item.Parent = ct.Type
@@ -1508,15 +1685,24 @@ func tryIntegrate(txn *Transaction, item *Item) bool {
 			// A keyed item still unresolved here is a genuine orphan (its
 			// container/origin was deleted and GC'd). Yjs drops it on every
 			// peer; do NOT graft it onto an arbitrary map by scanning the store,
-			// which diverges by integration order (#156). Orphan-store it.
-			store.Append(item)
+			// which diverges by integration order (#156). Store it as the GC
+			// struct Yjs integrates it as.
+			item.markGCOrphan()
+			appendTrimmed(store, item, existingEnd)
 			return true
 		}
 	}
 
 	// Origin present but referring to a future clock -> still blocked.
-	if item.Origin != nil && item.Origin.Clock >= store.NextClock(item.Origin.Client) {
-		return false
+	if item.Origin != nil {
+		items := store.clients[item.Origin.Client]
+		if len(items) == 0 {
+			return false
+		}
+		last := items[len(items)-1]
+		if item.Origin.Clock >= last.ID.Clock+uint64(last.Content.Len()) {
+			return false
+		}
 	}
 
 	// OriginRight referring to a future clock -> still blocked. Yjs's getMissing
@@ -1527,8 +1713,15 @@ func tryIntegrate(txn *Transaction, item *Item) bool {
 	// position (permanent divergence, review finding C-2). itemFutureDep already
 	// reports OriginRight as the missing dependency, so the item parks here and
 	// retries once that client's clock advances.
-	if item.OriginRight != nil && item.OriginRight.Clock >= store.NextClock(item.OriginRight.Client) {
-		return false
+	if item.OriginRight != nil {
+		items := store.clients[item.OriginRight.Client]
+		if len(items) == 0 {
+			return false
+		}
+		last := items[len(items)-1]
+		if item.OriginRight.Clock >= last.ID.Clock+uint64(last.Content.Len()) {
+			return false
+		}
 	}
 
 	// Resolve left neighbor for integrate().
@@ -1536,7 +1729,8 @@ func tryIntegrate(txn *Transaction, item *Item) bool {
 		item.Left = store.getItemCleanEnd(txn, item.Origin.Client, item.Origin.Clock)
 	}
 
-	item.integrate(txn, 0)
+	// A parked range may now overlap the store; integrate only its new suffix.
+	item.integrate(txn, int(existingEnd-item.ID.Clock))
 	return true
 }
 

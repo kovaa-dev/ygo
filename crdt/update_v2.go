@@ -1,8 +1,10 @@
 package crdt
 
 import (
+	"cmp"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/reearth/ygo/encoding"
@@ -349,12 +351,11 @@ func encodeV2Locked(doc *Doc, sv StateVector) []byte {
 	var groups []clientGroup
 	for client, items := range doc.store.clients {
 		svClock := sv.Clock(client)
-		var relevant []*Item
-		for _, item := range items {
-			if item.ID.Clock+uint64(item.Content.Len()) > svClock {
-				relevant = append(relevant, item)
-			}
-		}
+		// A client's items are clock-sorted and disjoint, so the ones the peer
+		// lacks are a suffix, found by binary search as Yjs writeStructs does.
+		relevant := items[sort.Search(len(items), func(i int) bool {
+			return items[i].ID.Clock+uint64(items[i].Content.Len()) > svClock
+		}):]
 		if len(relevant) > 0 {
 			groups = append(groups, clientGroup{client, relevant, svClock})
 		}
@@ -561,23 +562,44 @@ func encodeContentV2(enc *v2Encoder, c Content, offset int) {
 
 func encodeDeleteSetV2(enc *v2Encoder, ds DeleteSet) {
 	clients := make([]ClientID, 0, len(ds.clients))
-	for c := range ds.clients {
-		clients = append(clients, c)
+	for c, ranges := range ds.clients {
+		if len(nonEmptyRanges(ranges)) > 0 {
+			clients = append(clients, c)
+		}
 	}
 	// Yjs V2 writes delete set clients in DESCENDING order.
-	sort.Slice(clients, func(i, j int) bool { return clients[i] > clients[j] })
+	slices.SortFunc(clients, func(a, b ClientID) int { return cmp.Compare(b, a) })
 
 	enc.restEnc.WriteVarUint(uint64(len(clients)))
 	for _, c := range clients {
 		enc.resetDsCurVal()
 		enc.restEnc.WriteVarUint(uint64(c))
-		ranges := ds.clients[c]
+		ranges := nonEmptyRanges(ds.clients[c])
 		enc.restEnc.WriteVarUint(uint64(len(ranges)))
 		for _, r := range ranges {
 			enc.writeDsClock(r.Clock)
 			enc.writeDsLen(r.Len)
 		}
 	}
+}
+
+// nonEmptyRanges returns ranges without zero-length entries, which delete
+// nothing and have no V2 encoding (lengths are written as len-1). It returns
+// ranges itself when there are none to drop.
+func nonEmptyRanges(ranges []DeleteRange) []DeleteRange {
+	for i, r := range ranges {
+		if r.Len > 0 {
+			continue
+		}
+		kept := append(make([]DeleteRange, 0, len(ranges)-1), ranges[:i]...)
+		for _, r := range ranges[i+1:] {
+			if r.Len > 0 {
+				kept = append(kept, r)
+			}
+		}
+		return kept
+	}
+	return ranges
 }
 
 // ── V2 decoding ───────────────────────────────────────────────────────────────
@@ -613,6 +635,15 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 	}
 
 	var pending []*Item
+	var superseded groupSet
+	if numClients > 1 {
+		// Fail before integrating anything: a later malformed group must not
+		// leave earlier, superseded groups applied.
+		if superseded, err = supersededGroups(update, &initialV2, budget.v2Rest); err != nil {
+			return wrapUpdateErr(err)
+		}
+	}
+	budget.setSuperseded(superseded)
 
 	totalStructs := uint64(0)
 	for i := uint64(0); i < numClients; i++ {
@@ -634,6 +665,7 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 		}
 
 		existingEnd := sv.Clock(client)
+		drop := superseded.has(i)
 
 		for j := uint64(0); j < numStructs; j++ {
 			info, err := dec.readInfo()
@@ -651,6 +683,9 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 				l, err := dec.readLen()
 				if err != nil {
 					return wrapUpdateErr(err)
+				}
+				if drop {
+					continue
 				}
 				length := uint64(l)
 				itemEnd := clock + length
@@ -703,6 +738,9 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 				item, contentLen, derr = decodeItemV2(dec, txn.doc, client, clock, info)
 				if derr != nil {
 					return wrapUpdateErr(derr)
+				}
+				if drop {
+					continue
 				}
 			}
 
@@ -782,7 +820,6 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 		}
 	}
 
-	// Share the producer-first within-update resolver with V1.
 	if err := resolveWithinUpdatePending(txn, pending); err != nil {
 		return err
 	}
@@ -800,10 +837,7 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 	// pendingDs may be drainable even if pending items aren't — integrated
 	// items from this update might be targets of previously-parked deletes.
 	if len(txn.doc.store.pendingDs.clients) > 0 {
-		pendingDs := txn.doc.store.pendingDs
-		txn.doc.store.pendingDs = newDeleteSet()
-		stillUnresolvable := pendingDs.applyToPartial(txn)
-		txn.doc.store.pendingDs = stillUnresolvable
+		retryPendingDs(txn)
 	}
 
 	// Drain pending items whose dependencies have been satisfied by
@@ -862,10 +896,7 @@ func applyV2Txn(txn *Transaction, update []byte) (retErr error) {
 		// Retry pendingDs — freshly-integrated items may now be targets
 		// of previously-parked delete entries.
 		if progressed && len(txn.doc.store.pendingDs.clients) > 0 {
-			pendingDs := txn.doc.store.pendingDs
-			txn.doc.store.pendingDs = newDeleteSet()
-			stillUnresolvable := pendingDs.applyToPartial(txn)
-			txn.doc.store.pendingDs = stillUnresolvable
+			retryPendingDs(txn)
 		}
 		if !progressed {
 			// No progress this pass — infinite-loop guard. Items remain parked.
@@ -1170,7 +1201,7 @@ func decodeTypeContentV2(dec *v2Decoder, doc *Doc, typeRef byte) (*abstractType,
 }
 
 func decodeDeleteSetV2(dec *v2Decoder) (DeleteSet, error) {
-	ds := newDeleteSet()
+	ds := newOrderedDeleteSet()
 	n, err := dec.restDec.ReadVarUint()
 	if err != nil {
 		return ds, err
@@ -1200,6 +1231,9 @@ func decodeDeleteSetV2(dec *v2Decoder) (DeleteSet, error) {
 			length, err := dec.readDsLen()
 			if err != nil {
 				return ds, err
+			}
+			if _, seen := ds.clients[client]; !seen {
+				ds.order = append(ds.order, client) // Yjs applies a delete set in its encoded order
 			}
 			ds.clients[client] = append(ds.clients[client], DeleteRange{Clock: clock, Len: length})
 		}

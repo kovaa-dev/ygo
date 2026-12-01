@@ -15,6 +15,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/reearth/ygo/encoding"
 )
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -37,7 +39,7 @@ func newTxn(doc *Doc) *Transaction {
 		Local:       true,
 		deleteSet:   newDeleteSet(),
 		beforeState: doc.store.StateVector(),
-		changed:     make(map[*abstractType]map[string]struct{}),
+		changed:     make(map[*abstractType]changedType),
 	}
 }
 
@@ -406,22 +408,24 @@ func TestUnit_Doc_Transact_ObserverFiresOnce(t *testing.T) {
 
 func TestUnit_Doc_Transact_OriginForwarded(t *testing.T) {
 	doc := newTestDoc(1)
+	m := doc.GetMap("m")
 	var gotOrigin any
 	doc.OnUpdate(func(_ []byte, origin any) { gotOrigin = origin })
 
-	doc.Transact(func(_ *Transaction) {}, "my-origin")
+	doc.Transact(func(txn *Transaction) { m.Set(txn, "k", 1) }, "my-origin")
 
 	assert.Equal(t, "my-origin", gotOrigin)
 }
 
 func TestUnit_Doc_Transact_Unsubscribe(t *testing.T) {
 	doc := newTestDoc(1)
+	m := doc.GetMap("m")
 	calls := 0
 	unsub := doc.OnUpdate(func(_ []byte, _ any) { calls++ })
 
-	doc.Transact(func(_ *Transaction) {})
+	doc.Transact(func(txn *Transaction) { m.Set(txn, "k", 1) })
 	unsub()
-	doc.Transact(func(_ *Transaction) {})
+	doc.Transact(func(txn *Transaction) { m.Set(txn, "k", 2) })
 
 	assert.Equal(t, 1, calls, "observer must not fire after unsubscribe")
 }
@@ -932,34 +936,6 @@ func TestTransact_PanicFiresOnAfterTransaction(t *testing.T) {
 
 	require.NotNil(t, txnSeen, "OnAfterTransaction should fire on panic")
 	assert.NotEmpty(t, txnSeen.changed, "txn.changed must reflect the partial mutation")
-}
-
-func TestTransact_PanicWithNoMutationsFiresOnUpdateWithMinimalPayload(t *testing.T) {
-	// When fn panics before any mutation, OnUpdate still fires (consistent
-	// with the normal-path behavior of a no-op Transact). The payload is a
-	// well-formed but minimal V1 update — not nil — so subscribers should
-	// not treat "nil update" as a sentinel for "no changes". We verify
-	// round-trip application succeeds against a fresh doc without error.
-	doc := New()
-
-	var received [][]byte
-	doc.OnUpdate(func(update []byte, _ any) {
-		received = append(received, update)
-	})
-
-	func() {
-		defer func() { _ = recover() }()
-		doc.Transact(func(txn *Transaction) {
-			panic("immediate")
-		})
-	}()
-
-	require.Len(t, received, 1, "OnUpdate fires once per transaction, even on immediate-panic no-op")
-	require.NotNil(t, received[0])
-
-	// The payload applies cleanly to a fresh replica.
-	replica := New()
-	require.NoError(t, ApplyUpdateV1(replica, received[0], nil))
 }
 
 func TestTransact_PanicReraises(t *testing.T) {
@@ -1611,4 +1587,28 @@ func TestUnit_Doc_MaxPendingItems_DefaultIsHigh(t *testing.T) {
 
 	doc4 := New(WithMaxPendingItems(42))
 	assert.Equal(t, 42, doc4.maxPendingItemsLimit())
+}
+
+// A delete set is written with clients descending, as Yjs writes it, and a
+// decoded one is applied in the order it was written.
+func TestUnit_DeleteSet_EncodedClientOrder(t *testing.T) {
+	ds := newDeleteSet()
+	for _, c := range []ClientID{2, 3, 1} {
+		ds.add(ID{c, 0}, 1)
+	}
+	want := []ClientID{3, 2, 1}
+
+	enc := encoding.NewEncoder()
+	encodeDeleteSet(enc, ds)
+	got, err := decodeDeleteSet(encoding.NewDecoder(enc.Bytes()))
+	require.NoError(t, err)
+	assert.Equal(t, want, got.orderedClients(), "V1")
+
+	enc2 := newV2Encoder()
+	encodeDeleteSetV2(enc2, ds)
+	dec2, err := newV2Decoder(enc2.toBytes())
+	require.NoError(t, err)
+	got2, err := decodeDeleteSetV2(dec2)
+	require.NoError(t, err)
+	assert.Equal(t, want, got2.orderedClients(), "V2")
 }

@@ -228,8 +228,9 @@ explicitly or reconcile peers via a sync step 1/2 exchange.
 ### `CloseRoom(name, force)`
 
 Explicit teardown for rooms created by `Apply` that never accumulated
-peer connections. Without `CloseRoom`, such rooms linger until process
-exit.
+peer connections. With `RoomIdleTimeout` at zero (the default), such rooms
+linger until process exit without `CloseRoom`; with `RoomIdleTimeout > 0`
+the idle sweeper reclaims them once they have been idle that long.
 
 ```go
 if err := server.CloseRoom("my-room", false); err != nil { /* ... */ }
@@ -373,7 +374,7 @@ type PersistenceAdapter interface {
 }
 ```
 
-`LoadDoc` is called once when the first peer connects to a room; the result seeds the in-memory doc. `StoreUpdate` is called on every committed transaction. Writes run on a per-room worker goroutine — slow storage doesn't block peers. Wire an adapter in via `NewServerWithPersistence(adapter)`.
+`LoadDoc` is called once when the first peer connects to a room; the result seeds the in-memory doc. `StoreUpdate` is called on every committed transaction that changes the doc. Writes run on a per-room worker goroutine — slow storage doesn't block peers. Wire an adapter in via `NewServerWithPersistence(adapter)`.
 
 By default (v1.36.0) these writes are coalesced: the worker debounces bursts of updates into a single merged `StoreUpdate` call using a 2s window (reset on each new update) capped by a 10s max wait, matching Hocuspocus's default debounce behaviour. Tune it via `Server.PersistCoalesceWindow` / `Server.PersistCoalesceMaxWait`, or set `PersistCoalesceWindow` to a negative value (e.g. `-1`) to disable coalescing and restore strict one-write-per-update persistence.
 
@@ -496,12 +497,14 @@ flag-driven demo. `mobile.SyncClient` is the `gomobile` binding — see
 
 The [`mobile/`](mobile/) subpackage is a [`gomobile bind`](https://pkg.go.dev/golang.org/x/mobile/cmd/gomobile)-able façade over `crdt` and `awareness`, so you can embed ygo natively in iOS and Android apps — **no JavaScript runtime and no CGO**. It is a **full on-device editor**: a Swift/Kotlin app can edit locally, sync, render, exchange presence, and subscribe to push change-notifications — not just receive and display.
 
-```
-gomobile bind -target=ios                ./mobile   # → Mobile.xcframework
-gomobile bind -target=android -androidapi 21 ./mobile  # → mobile.aar
+```sh
+cd mobile
+go install tool                              # pinned gomobile + gobind
+gomobile bind -target=ios .                  # → Mobile.xcframework
+gomobile bind -target=android -androidapi 21 .  # → mobile.aar
 ```
 
-`Doc` exposes sync (`ApplyUpdate`, `EncodeStateAsUpdate`, `EncodeStateVector`, `EncodeDiff`), read accessors (`GetText`, `GetTextJSON`, `GetMapJSON`, `GetArrayJSON`), on-device mutators (`InsertText`, `FormatText`, `DeleteText`, `InsertArray`, `DeleteArray`, `SetMap`, `DeleteMapKey`, …), and change observers (`Observe`); `Awareness` exposes presence (`SetLocalState`, `StatesJSON`, `EncodeAll`, `ApplyUpdate`) plus its own `Observe`. Every exported signature uses only gomobile-safe types (`string` / `int64` / `bool` / `[]byte` / `error`, plus the bound `*Doc` / `*Awareness` / `*Subscription` and observer interfaces), and `Close()` releases the native state. `gomobile` is a build-time tool, not a dependency — `go.mod` is unchanged. See [`mobile/README.md`](mobile/README.md) for the build matrix, threading and lifecycle guidance, binary size / ABI notes, and Kotlin / Swift snippets.
+`Doc` exposes sync (`ApplyUpdate`, `EncodeStateAsUpdate`, `EncodeStateVector`, `EncodeDiff`), read accessors (`GetText`, `GetTextJSON`, `GetMapJSON`, `GetArrayJSON`), on-device mutators (`InsertText`, `FormatText`, `DeleteText`, `InsertArray`, `DeleteArray`, `SetMap`, `DeleteMapKey`, …), and change observers (`Observe`); `Awareness` exposes presence (`SetLocalState`, `StatesJSON`, `EncodeAll`, `ApplyUpdate`) plus its own `Observe`. Every exported signature uses only gomobile-safe types (`string` / `int64` / `bool` / `[]byte` / `error`, plus the bound `*Doc` / `*Awareness` / `*Subscription` and observer interfaces), and `Close()` releases the native state. `mobile/` is its own Go module (Go 1.26+, which `golang.org/x/mobile` requires), so the root module's Go 1.23 floor and dependencies are unaffected; import it with `go get github.com/reearth/ygo/mobile`. See [`mobile/README.md`](mobile/README.md) for the build matrix, threading and lifecycle guidance, binary size / ABI notes, and Kotlin / Swift snippets.
 
 `SyncClient` (v1.48.0, #165) makes that on-device `Doc` **self-syncing**: `NewSyncClient(url, dbPath, token)` returns one wired to a `provider/websocket`-compatible server, persisting locally and reconnecting on its own with no platform-side reconnect logic to write. See [Offline-First Client](#offline-first-client) above and [`mobile/README.md`](mobile/README.md#self-syncing-syncclient) for Kotlin/Swift call shapes.
 
@@ -566,6 +569,30 @@ server.Authorize = func(r *http.Request) (ygws.ConnectionConfig, bool) {
     return ygws.ConnectionConfig{ReadOnly: !isEditor(r)}, true
 }
 ```
+
+`ConnectionConfig.Identity` (v1.56.0) attaches whatever names the connection's user, a user ID or a session. ygo never reads it; `Server.OnPeerUpdate` receives it as `PeerUpdateInfo.Identity` with each update that connection sends, so the hook can tell which authenticated connection a frame arrived on:
+
+```go
+server.Authorize = func(r *http.Request) (ygws.ConnectionConfig, bool) {
+    user, ok := authenticate(r)
+    if !ok {
+        return ygws.ConnectionConfig{}, false
+    }
+    return ygws.ConnectionConfig{ReadOnly: !user.CanEdit, Identity: user.ID}, true
+}
+server.OnPeerUpdate = func(info ygws.PeerUpdateInfo, apply func() error) error {
+    if err := apply(); err != nil {
+        return err
+    }
+    userID, _ := info.Identity.(string)
+    rateLimitWrites(userID)
+    return nil
+}
+```
+
+**`Identity` names the connection that transmitted the update, not the author of the items inside it.** A reconnecting client answers sync step-1 with a step-2 carrying everything it holds, including items other users authored, and that frame reaches the hook under the reconnecting connection's identity. Treat it as "this connection sent these bytes" — for per-item authorship, read the client IDs in `info.Update`, which are the CRDT's own and are not an authenticated identity either.
+
+Two more limits worth knowing. `OnPeerUpdate` fires only for peers connected to this node: updates relayed in from other cluster nodes, and `Server.Apply`, bypass the hook and carry no identity, so what a single node records is not the whole document's history. And an in-band token accepted by `Server.OnTokenAuth` replaces the connection's `ConnectionConfig` whole — its `Identity`, and also its `ReadOnly`, which reverts to false unless the hook sets it.
 
 ### Graceful shutdown
 

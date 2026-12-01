@@ -1,7 +1,5 @@
 package crdt
 
-import "encoding/json"
-
 // contentForValue wraps a YMap value into Content. A *Doc becomes a ContentDoc
 // (subdocument embedding, Yjs parity: ymap.set(k, new Y.Doc())); everything else
 // becomes ContentAny.
@@ -76,11 +74,7 @@ func (m *YMap) prepareFire(txn *Transaction, keysChanged map[string]struct{}) fu
 	snap := make([]mapSub, len(m.observers))
 	copy(snap, m.observers)
 	e := YMapEvent{Target: m, Txn: txn, KeysChanged: keysChanged, Keys: keys}
-	return func() {
-		for _, s := range snap {
-			s.fn(e)
-		}
-	}
+	return func() { callAll(snap, func(s mapSub) { s.fn(e) }) }
 }
 
 // computeKeys derives the per-key KeyChange map (#74 D2) for every key in
@@ -339,7 +333,7 @@ func (m *YMap) Keys() []string {
 }
 
 // Entries returns a snapshot of all live key-value pairs. Nested shared
-// types are recursively unwrapped (#75): nested YArray → []any, nested
+// types are iteratively unwrapped (#75): nested YArray → []any, nested
 // YMap → map[string]any, nested YText → string. Pre-fix these were
 // silently dropped from the output.
 //
@@ -352,36 +346,12 @@ func (m *YMap) Entries() map[string]any {
 	return m.entriesLocked()
 }
 
-// entriesLocked is the lock-free body of Entries; callers must already
-// hold the doc lock. Used by Entries (top-level) and toJSONValue (during
-// recursive unwrap of nested types).
+// entriesLocked is the lock-free body of Entries; callers must already hold
+// the doc lock.
 func (m *YMap) entriesLocked() map[string]any {
-	if m.detached() {
-		out := make(map[string]any, len(m.prelim))
-		for k, v := range m.prelim {
-			out[k] = prelimJSONValue(v)
-		}
-		return out
-	}
-	t := &m.abstractType
-	out := make(map[string]any, len(t.itemMap))
-	for k, item := range t.itemMap {
-		if item.Deleted {
-			continue
-		}
-		// ContentJSON (legacy wire tag 2) reads like ContentAny.
-		if v, ok := lastPlainVal(item.Content); ok {
-			out[k] = v
-			continue
-		}
-		switch c := item.Content.(type) {
-		case *ContentEmbed:
-			out[k] = c.Val
-		case *ContentType:
-			out[k] = toJSONValue(c)
-		}
-	}
-	return out
+	value := nestedJSONValue(m)
+	entries, _ := value.(map[string]any)
+	return entries
 }
 
 // ForEach calls fn for every live (non-deleted) key-value pair in the map,
@@ -414,10 +384,14 @@ func (m *YMap) ForEach(fn func(key string, value any)) {
 	}
 }
 
-// ToJSON returns the map serialised as a JSON object.
+// ToJSON returns the map serialised as a JSON object with sorted keys: the
+// bytes json.Marshal(m.Entries()) would produce, without recursing once per
+// nested shared type. Values are copied out under the document's read lock and
+// formatted after it is released, so a MarshalJSON method may read or write
+// the document.
 // Must not be called from inside a Transact callback.
 func (m *YMap) ToJSON() ([]byte, error) {
-	return json.Marshal(m.Entries())
+	return marshalSharedJSON(m.doc, m)
 }
 
 // Observe registers fn to be called after every transaction that modifies this

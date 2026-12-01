@@ -131,7 +131,7 @@ func budgetSortedClients(doc *Doc, enc *encoding.Encoder) []ClientID {
 		}
 		clients = append(clients, client)
 	}
-	sort.Slice(clients, func(i, j int) bool { return clients[i] < clients[j] })
+	sort.Slice(clients, func(i, j int) bool { return clients[i] > clients[j] })
 	enc.Work(0)
 	return clients
 }

@@ -3,8 +3,11 @@ package crdt
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -97,9 +100,15 @@ func (txt *YText) prepareFire(txn *Transaction, _ map[string]struct{}) func() {
 	copy(snap, txt.observers)
 	e := YTextEvent{Target: txt, Txn: txn, Delta: delta}
 	return func() {
-		for _, s := range snap {
-			s.fn(e)
-		}
+		// A text whose own observer panics does not start the format cleanup, as in Yjs.
+		returned := false
+		defer func() {
+			if !returned {
+				e.Txn.skipCleanup(&e.Target.abstractType)
+			}
+		}()
+		callAll(snap, func(s textSub) { s.fn(e) })
+		returned = true
 	}
 }
 
@@ -300,23 +309,16 @@ func (txt *YText) Len() int { return txt.length }
 
 // Insert inserts text at logical character position index.
 //
-// Attribute semantics (#71 vectors A2 + A3, v1.13.0):
+// Attribute semantics match Yjs's YText.insert:
 //
-//   - When attrs is nil or empty, the new text inherits whatever
-//     ContentFormat markers are in effect at the cursor position
-//     (computed via currentAttributesAt). Typing at the end of bold
-//     text continues being bold without the caller passing {bold:true}
-//     explicitly. Matches Yjs JS's insertText inheritance behavior.
+//   - When attrs is nil or empty, the new text inherits the formatting in
+//     effect at the cursor: typing at the end of bold text stays bold. (Yjs
+//     inherits only when the attributes argument is omitted; an explicit {}
+//     there clears every attribute.)
 //
-//   - When attrs is non-empty, the difference between attrs and the
-//     cursor's currentAttributes drives marker emission. Opening
-//     markers are inserted for keys that need to change; after the
-//     text item, negating closing markers are emitted to revert to the
-//     pre-insert state. Without these closers, formatting would bleed
-//     rightward through subsequent retained text — the A3 gap pre-fix.
-//
-// Keys whose requested value already matches the current state produce no
-// markers (empty diff = no work).
+//   - When attrs is non-empty, the text carries exactly attrs: every attribute
+//     in effect at the cursor that attrs does not name is cleared for the
+//     insert, and closing markers restore the surrounding formatting after it.
 func (txt *YText) Insert(txn *Transaction, index int, text string, attrs Attributes) {
 	if b := txn.localBudget(); b != nil {
 		b.mustAllocate(2048 + uint64(len(attrs))*2048)
@@ -335,100 +337,23 @@ func (txt *YText) Insert(txn *Transaction, index int, text string, attrs Attribu
 		return
 	}
 	t := &txt.abstractType
+	if len(attrs) > 0 {
+		t.insertText(txn, t.findTextPos(txn, index), NewContentString(text), attrs, true)
+		return
+	}
+
+	// Inheriting insert: no markers, so the cursor's attributes are never
+	// needed — skipping that O(n) walk keeps typing in a long doc near O(1).
 	left, offset := t.leftNeighbourAt(index)
 	if offset > 0 {
 		splitItem(txn, left, offset)
 		// left is now the left half; left.Right is the right half.
 	}
 	// Anchor after any adjacent tombstones (Yjs text-insert parity, #160).
-	left = t.skipDeletedForTextAnchor(left)
-
-	// Fast path: when caller passed nil/empty attrs, there's nothing to diff,
-	// no markers to emit, and the new text inherits surrounding formatting
-	// via the existing markers in the linked list — ToDelta walks them as it
-	// emits the new text. Skipping currentAttributesAt here is what keeps
-	// sequential typing in a long doc at near-O(1) per Insert instead of
-	// degrading to O(n²) — currentAttributesAt itself is O(n) (walks from
-	// txt.start to the anchor).
-	type diffEntry struct {
-		key    string
-		newVal any
-		oldVal any // currentAttrs[key], or nil if absent
-		hadKey bool
-	}
-	var diff []diffEntry
-	if len(attrs) > 0 {
-		// Caller passed explicit attrs — we need currentAttributes to compute
-		// which keys actually need an open/close pair around the insert.
-		currentAttrs := txt.currentAttributesAt(left)
-
-		// Deterministic emission order — Go map iteration is randomized, but
-		// linked-list order is observable, so sort keys.
-		keys := make([]string, 0, len(attrs))
-		for k := range attrs {
-			txt.localWork()
-
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			txt.localWork()
-
-			newVal := attrs[k]
-			oldVal, hadKey := currentAttrs[k]
-			// Treat (absent in current) and (newVal == nil) as the same state
-			// — both mean "no formatting for this key." No marker needed.
-			if !hadKey && newVal == nil {
-				continue
-			}
-			// reflect.DeepEqual safely compares any JSON-decoded value
-			// (including []any / map[string]any), where `==` would panic.
-			same := hadKey && reflect.DeepEqual(oldVal, newVal)
-			if same {
-				continue
-			}
-			diff = append(diff, diffEntry{key: k, newVal: newVal, oldVal: oldVal, hadKey: hadKey})
-		}
-	}
-
-	var origin *ID
-	var originRight *ID
-	if left != nil {
-		end := left.ID.Clock + uint64(left.Content.Len()) - 1
-		origin = &ID{Client: left.ID.Client, Clock: end}
-		if left.Right != nil {
-			id := left.Right.ID
-			originRight = &id
-		}
-	} else if t.start != nil {
-		id := t.start.ID
-		originRight = &id
-	}
-
-	clock := txn.doc.store.NextClock(txn.doc.clientID)
-
-	// Opening markers — one per key whose value needs to change.
-	for _, d := range diff {
-		txt.localWork()
-
-		fmtItem := &Item{
-			ID:          ID{Client: txn.doc.clientID, Clock: clock},
-			Origin:      origin,
-			OriginRight: originRight,
-			Left:        left,
-			Parent:      t,
-			Content:     NewContentFormat(d.key, d.newVal),
-		}
-		fmtItem.integrate(txn, 0)
-		left = fmtItem
-		origin = &ID{Client: fmtItem.ID.Client, Clock: fmtItem.ID.Clock}
-		originRight = nil
-		clock = txn.doc.store.NextClock(txn.doc.clientID)
-	}
-
-	// The text item itself.
+	left, cur := t.skipDeletedForTextAnchor(left)
+	origin, originRight := itemOrigins(left, t)
 	item := &Item{
-		ID:          ID{Client: txn.doc.clientID, Clock: clock},
+		ID:          ID{Client: txn.doc.clientID, Clock: txn.doc.store.NextClock(txn.doc.clientID)},
 		Origin:      origin,
 		OriginRight: originRight,
 		Left:        left,
@@ -441,113 +366,9 @@ func (txt *YText) Insert(txn *Transaction, index int, text string, attrs Attribu
 		t.insertHint = index
 	}
 	item.integrate(txn, 0)
-
-	// Negating (closing) markers — for each diff key, revert to the pre-insert
-	// state. If the key was absent in currentAttrs, emit a nil-value marker
-	// (which deletes the key from currentAttributes going forward). If the key
-	// had a prior value, emit a marker carrying that value (restoring it).
-	//
-	// Without this loop, the opened attributes would bleed past the inserted
-	// text into subsequent retained content — the A3 gap.
-	if len(diff) > 0 {
-		left = item
-		// Origin must be the LAST clock of the text item (item.ID.Clock + Len - 1),
-		// not the first — otherwise YATA places the closer mid-text rather than
-		// immediately after.
-		origin = &ID{
-			Client: item.ID.Client,
-			Clock:  item.ID.Clock + uint64(item.Content.Len()) - 1,
-		}
-		if left.Right != nil {
-			rid := left.Right.ID
-			originRight = &rid
-		} else {
-			originRight = nil
-		}
-		clock = txn.doc.store.NextClock(txn.doc.clientID)
-
-		for _, d := range diff {
-			txt.localWork()
-
-			var revertVal any
-			if d.hadKey {
-				revertVal = d.oldVal
-			}
-			closeItem := &Item{
-				ID:          ID{Client: txn.doc.clientID, Clock: clock},
-				Origin:      origin,
-				OriginRight: originRight,
-				Left:        left,
-				Parent:      t,
-				Content:     NewContentFormat(d.key, revertVal),
-			}
-			closeItem.integrate(txn, 0)
-			left = closeItem
-			origin = &ID{Client: closeItem.ID.Client, Clock: closeItem.ID.Clock}
-			originRight = nil
-			clock = txn.doc.store.NextClock(txn.doc.clientID)
-		}
+	if cur != nil {
+		t.cacheAttrsAfter(item, *cur)
 	}
-}
-
-// currentAttributesAt computes the format state in effect at the cursor
-// position immediately AFTER `anchor`. Walks from txt.start to anchor,
-// applying each live ContentFormat marker in linked-list order. Tombstoned
-// markers are skipped — they no longer contribute to the formatting state.
-//
-// When anchor is nil, the cursor is BEFORE any item (insertion at the
-// document start), so no markers can be in effect — returns an empty map
-// without walking the list. Without this early exit, the loop would walk
-// the whole document and return the end-state attrs instead of the
-// start-state attrs.
-//
-// Added in v1.13.0 (#71 vectors A2 + A3). The caller is responsible for
-// not invoking this with stale anchor pointers; YText.Insert calls it
-// immediately after leftNeighbourAt.
-//
-// Marker-era fast path (#181): a ContentFormat item can only ever exist if
-// hasFormatting is true (item.go sets it the first time one integrates, and
-// it is sticky), so when hasFormatting is false the walk below is guaranteed
-// to find nothing and always returns an empty map — we can skip it entirely
-// rather than walk from txt.start to anchor. This is what keeps a first-ever
-// attrs-carrying Insert on an otherwise-plain document O(1) instead of O(n);
-// once any formatting exists, the exact walk resumes so scattered markers
-// anywhere before anchor are still picked up correctly (search markers only
-// track rendered position, not accumulated attribute state, so they cannot
-// safely shortcut this in general). Gated on t.disableMarkers too
-// so the force-cold test seam still exercises the full walk.
-func (txt *YText) currentAttributesAt(anchor *Item) Attributes {
-	if txt.doc != nil && txt.doc.processingBudget != nil {
-		txt.doc.processingBudget.mustAllocate(256)
-	}
-	t := &txt.abstractType
-	if !t.disableMarkers && !t.hasFormatting {
-		return make(Attributes)
-	}
-	attrs := make(Attributes)
-	if anchor == nil {
-		return attrs
-	}
-	for item := txt.start; item != nil; item = item.Right {
-		txt.localWork()
-
-		if !item.Deleted {
-			if cf, ok := item.Content.(*ContentFormat); ok {
-				if cf.Val == nil {
-					delete(attrs, cf.Key)
-				} else {
-					if txt.doc != nil && txt.doc.processingBudget != nil {
-						txt.doc.processingBudget.mustAllocate(256)
-					}
-					attrs[cf.Key] = cf.Val
-				}
-			}
-		}
-		if item == anchor {
-			break
-		}
-	}
-	return attrs
 }
 
 // InsertEmbed inserts an embedded object (image, formula, video metadata, or
@@ -555,9 +376,9 @@ func (txt *YText) currentAttributesAt(anchor *Item) Attributes {
 // embed counts as one UTF-16 code unit in the document's length, matching
 // Yjs JS's `YText.insertEmbed` semantics.
 //
-// attrs may carry inline attributes that apply ONLY to this embed item.
-// They are emitted as opening + closing ContentFormat markers around the
-// embed so subsequent inserts are unaffected. Pass nil for an unstyled embed.
+// The embed carries exactly attrs, as in Yjs: every attribute in effect at the
+// cursor that attrs does not name is cleared for it, so an embed inside bold
+// text is not bold unless attrs says so. Pass nil for an unstyled embed.
 // Like attribute values, embed is stored in the form V1 and V2 both encode
 // (see Attributes) and InsertEmbed panics on a value with none, such as a
 // shared type (YMap, YText, ...).
@@ -581,237 +402,82 @@ func (txt *YText) InsertEmbed(txn *Transaction, index int, embed any, attrs Attr
 		return
 	}
 	t := &txt.abstractType
-	left, offset := t.leftNeighbourAt(index)
-	if offset > 0 {
-		splitItem(txn, left, offset)
-	}
-	// Anchor after any adjacent tombstones (Yjs text-insert parity, #160).
-	left = t.skipDeletedForTextAnchor(left)
-
-	var origin *ID
-	var originRight *ID
-	if left != nil {
-		end := left.ID.Clock + uint64(left.Content.Len()) - 1
-		origin = &ID{Client: left.ID.Client, Clock: end}
-		if left.Right != nil {
-			id := left.Right.ID
-			originRight = &id
-		}
-	} else if t.start != nil {
-		id := t.start.ID
-		originRight = &id
-	}
-
-	clock := txn.doc.store.NextClock(txn.doc.clientID)
-
-	// Opening attr markers — same pattern as Insert with attrs.
-	if len(attrs) > 0 {
-		for k, v := range attrs {
-			txt.localWork()
-
-			fmtItem := &Item{
-				ID:          ID{Client: txn.doc.clientID, Clock: clock},
-				Origin:      origin,
-				OriginRight: originRight,
-				Left:        left,
-				Parent:      t,
-				Content:     NewContentFormat(k, v),
-			}
-			fmtItem.integrate(txn, 0)
-			left = fmtItem
-			origin = &ID{Client: fmtItem.ID.Client, Clock: fmtItem.ID.Clock}
-			originRight = nil
-			clock = txn.doc.store.NextClock(txn.doc.clientID)
-		}
-	}
-
-	// The embed item itself.
-	item := &Item{
-		ID:          ID{Client: txn.doc.clientID, Clock: clock},
-		Origin:      origin,
-		OriginRight: originRight,
-		Left:        left,
-		Parent:      t,
-		Content:     NewContentEmbed(embed),
-	}
-	if index > 0 {
-		t.insertHint = index
-	}
-	item.integrate(txn, 0)
-
-	// Closing (negating) attr markers — without these the attrs would bleed
-	// into subsequent content. Unlike Insert (which currently doesn't emit
-	// negated attrs — that's the deferred A3 work), InsertEmbed scopes attrs
-	// to the embed exactly, so we always close here.
-	if len(attrs) > 0 {
-		left = item
-		origin = &ID{Client: item.ID.Client, Clock: item.ID.Clock}
-		if left.Right != nil {
-			rid := left.Right.ID
-			originRight = &rid
-		} else {
-			originRight = nil
-		}
-		clock = txn.doc.store.NextClock(txn.doc.clientID)
-
-		for k := range attrs {
-			txt.localWork()
-
-			closeItem := &Item{
-				ID:          ID{Client: txn.doc.clientID, Clock: clock},
-				Origin:      origin,
-				OriginRight: originRight,
-				Left:        left,
-				Parent:      t,
-				Content:     NewContentFormat(k, nil),
-			}
-			closeItem.integrate(txn, 0)
-			left = closeItem
-			origin = &ID{Client: closeItem.ID.Client, Clock: closeItem.ID.Clock}
-			originRight = nil
-			clock = txn.doc.store.NextClock(txn.doc.clientID)
-		}
-	}
+	t.insertText(txn, t.findTextPos(txn, index), NewContentEmbed(embed), attrs, true)
 }
 
-// Delete removes length characters starting at logical position index.
-//
-// After the range is tombstoned, Delete examines ContentFormat markers in
-// the local deletion region and tombstones any that no longer wrap live
-// content — matching Yjs JS's cleanupFormattingGap. Without this, repeated
-// edits leave orphan markers that bloat the store and inflate the encoded
-// delete-set. See #71 vector A4.
-//
-// The scan is gated on txt.hasFormatting: YText that has never had a
-// ContentFormat integrated (the common plain-text case) skips the walk
-// entirely. This mirrors Yjs's `_hasFormatting` flag gating and is the
-// dominant perf win on head-delete workloads in plain-text documents (#86).
-//
-// When the scan does run it is scoped to the region between the item just
-// before the deletion and the first live countable item after it, so the
-// per-Delete cost is O(region size + scope size of any markers found)
-// rather than O(document).
+// Delete removes length characters starting at logical position index, then
+// the format markers the deletion left redundant, as Yjs's deleteText does.
 func (txt *YText) Delete(txn *Transaction, index, length int) {
 	if txt.detached() {
 		txt.buffer(func(txn *Transaction) { txt.Delete(txn, index, length) })
 		return
 	}
-	// Capture the anchor immediately before the deletion start so we can
-	// walk forward from there post-deletion. nil means "start of document."
-	var startAnchor *Item
-	if index > 0 {
-		startAnchor, _ = txt.leftNeighbourAt(index)
-	}
-
-	deleteRange(&txt.abstractType, txn, index, length)
-
-	if !txt.hasFormatting {
-		// No ContentFormat has ever been integrated into this type — nothing
-		// to clean up. Skip the walk: this is the head-delete benchmark's
-		// dominant saving (#86).
+	if length == 0 || index > txt.length {
 		return
 	}
-	txt.cleanupDanglingFormatsInRegion(txn, startAnchor)
+	// The cursor Yjs's findPosition gives: right after the character before
+	// index, before any marker or tombstone that follows it.
+	t := &txt.abstractType
+	var pos itemTextPos
+	if index > 0 {
+		left, offset := t.leftNeighbourAt(index)
+		if offset > 0 {
+			splitItem(txn, left, offset)
+		}
+		pos = itemTextPos{left: left, right: left.Right, index: index}
+	} else {
+		pos.right = t.firstLiveFromStart()
+	}
+	t.deleteText(txn, &pos, length, nil)
 }
 
-// cleanupDanglingFormatsInRegion tombstones ContentFormat items in the local
-// region of a recent deletion whose effect zone now contains no live
-// countable content. Called from Delete with the item immediately before
-// the deletion (#71 vector A4).
-//
-// Two categories of redundancy:
-//   - An opener `{key: val}` is redundant when no live countable item lies
-//     between it and the next same-key marker (the scope boundary).
-//   - A closer `{key: nil}` is redundant when no live opener for the same
-//     key precedes it within scope.
-//
-// The outer walk is bounded: we stop after seeing one live countable item
-// past the deletion, which is enough to cover markers whose scope was
-// changed by this delete. Markers further away are unaffected by this
-// specific deletion.
-func (txt *YText) cleanupDanglingFormatsInRegion(txn *Transaction, startAnchor *Item) {
-	var node *Item
-	if startAnchor == nil {
-		// Sequential head-deletes (the BenchmarkYText_Delete worst case)
-		// accumulate tombstones at txt.start; without the memoised pointer
-		// every cleanup re-walks all of them and the per-delete cost is
-		// O(deletes-so-far). Use the cache instead — issue #86.
-		node = txt.firstLiveFromStart()
-	} else {
-		node = startAnchor.Right
+// deleteText deletes length characters from the cursor pos, then the format
+// markers that the deletion leaves redundant (cleanupDeleteGap). A non-nil
+// cur, the attributes at pos, ends as Yjs leaves the cursor's attributes;
+// ApplyDelta reads them for its next op. Mirrors Yjs deleteText. Moves are out
+// of scope: only YArray.Move makes a ContentMove, so a text never holds one.
+func (t *abstractType) deleteText(txn *Transaction, pos *itemTextPos, length int, cur *attrState) {
+	origLen := length
+	start := pos.right
+	// Read before the loop: once the range is gone, the first live item can
+	// lie past start, and the cleanup's walk left would cross every tombstone.
+	var firstLive *Item
+	if t.hasFormatting {
+		firstLive = t.firstLiveFromStart()
 	}
-	seenLivePast := false
-	for node != nil {
-		txt.localWork()
-
-		next := node.Right
-		if node.Deleted {
-			node = next
-			continue
-		}
-		if cf, ok := node.Content.(*ContentFormat); ok {
-			if cf.Val == nil {
-				// Closer: walk Left until a same-key marker. A tombstoned
-				// marker doesn't count as a live opener.
-				hasLiveOpener := false
-				for p := node.Left; p != nil; p = p.Left {
-					txt.localWork()
-
-					if p.Deleted {
-						continue
-					}
-					pcf, isFmt := p.Content.(*ContentFormat)
-					if !isFmt {
-						continue
-					}
-					if pcf.Key != cf.Key {
-						continue
-					}
-					if pcf.Val != nil {
-						hasLiveOpener = true
-					}
-					break
+	keptContent := false
+	for length > 0 && pos.right != nil {
+		t.localWork()
+		item := pos.right
+		if !item.Deleted {
+			switch c := item.Content.(type) {
+			case *ContentString, *ContentEmbed, *ContentType:
+				if length < item.Content.Len() {
+					splitItem(txn, item, length)
 				}
-				if !hasLiveOpener {
-					node.delete(txn)
+				length -= item.Content.Len()
+				item.delete(txn)
+			case *ContentFormat:
+				if cur != nil {
+					cur.apply(c)
 				}
-			} else {
-				// Opener: walk Right looking for live countable content in
-				// scope (until the next same-key marker).
-				hasLiveInScope := false
-				for n := node.Right; n != nil; n = n.Right {
-					txt.localWork()
-
-					if n.Deleted {
-						continue
-					}
-					if ncf, isFmt := n.Content.(*ContentFormat); isFmt {
-						if ncf.Key == cf.Key {
-							break
-						}
-						continue
-					}
-					if n.Content.IsCountable() {
-						hasLiveInScope = true
-						break
-					}
-				}
-				if !hasLiveInScope {
-					node.delete(txn)
-				}
+			default:
+				pos.index += item.Content.Len()
+				keptContent = true
 			}
-			node = next
-			continue
 		}
-		if node.Content.IsCountable() {
-			if seenLivePast {
-				// We've seen one live countable past the deletion; markers
-				// further on couldn't have been affected by this delete.
-				break
-			}
-			seenLivePast = true
-		}
-		node = next
+		pos.left, pos.right = item, item.Right
+	}
+	if t.hasFormatting && start != nil {
+		cleanupDeleteGap(txn, start, pos.right, firstLive, cur)
+	}
+	switch deleted := origLen - length; {
+	case keptContent:
+		// Content kept inside the range sits between deleted runs, so no
+		// single shift moves every search marker to its item's start.
+		t.clearMarkers()
+	case deleted > 0:
+		t.updateMarkerChanges(pos.index, -deleted)
 	}
 }
 
@@ -872,7 +538,7 @@ func (txt *YText) Format(txn *Transaction, index, length int, attrs Attributes) 
 // walk per op. Format itself is just findTextPos + this call. Mirrors Yjs JS
 // YText.formatText's body (see Format's doc comment for the full rationale).
 func (t *abstractType) applyFormatAtPos(txn *Transaction, pos *itemTextPos, length int, attrs Attributes) {
-	if len(attrs) == 0 || length <= 0 {
+	if length < 0 {
 		return
 	}
 	// Deterministic emission order — Go map iteration is randomized, but
@@ -885,27 +551,25 @@ func (t *abstractType) applyFormatAtPos(txn *Transaction, pos *itemTextPos, leng
 	}
 	sort.Strings(keys)
 
-	minimizeAttributeChanges(pos, attrs)
+	minimizeAttributeChanges(pos, attrs, txn.budget)
 	negated := t.insertAttributes(txn, pos, keys, attrs)
 
 	remaining := length
 	for pos.right != nil &&
-		(remaining > 0 || (len(negated) > 0 && (pos.right.Deleted || isContentFormat(pos.right)))) {
-		t.localWork()
-
+		(remaining > 0 || (negated.len() > 0 && (pos.right.Deleted || isContentFormat(pos.right)))) {
 		if !pos.right.Deleted {
 			if cf, ok := pos.right.Content.(*ContentFormat); ok {
 				if _, touched := attrs[cf.Key]; touched {
-					if attrEqual(attrs[cf.Key], cf.Val) {
+					if attrEqualWithBudget(attrs[cf.Key], cf.Val, txn.budget) {
 						// Past this marker the value already matches the target.
-						delete(negated, cf.Key)
+						negated.del(cf.Key)
 					} else {
 						if remaining == 0 {
 							// Don't extend the restore set past the range.
 							break
 						}
 						// This value follows the range — restore it afterwards.
-						negated[cf.Key] = cf.Val
+						negated.set(cf.Key, cf.Val)
 					}
 					pos.right.delete(txn)
 				}
@@ -922,7 +586,7 @@ func (t *abstractType) applyFormatAtPos(txn *Transaction, pos *itemTextPos, leng
 		pos.forward()
 	}
 
-	t.insertNegatedAttributes(txn, pos, negated, keys)
+	t.insertNegatedAttributes(txn, pos, negated)
 }
 
 // isContentFormat reports whether item carries a ContentFormat marker.
@@ -931,14 +595,138 @@ func isContentFormat(item *Item) bool {
 	return ok
 }
 
-// attrEqual reports whether two attribute values are equal, treating a missing
-// key and a nil value as the same "no formatting" state. reflect.DeepEqual is
-// used so JSON-decoded composite values (maps/slices) compare without panicking.
-func attrEqual(a, b any) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
+// attrEqual reports whether a format changes anything. It is Yjs's equalAttrs
+// — JS === , or a compare of two objects' entries — with one deliberate
+// difference: Yjs compares a nested object by identity, and ygo cannot.
+// textValueAt copies every map and slice a caller passes, so the document
+// never holds the caller's object and no two values ever share one. Comparing
+// nested objects by identity would make every re-format of a nested attribute
+// write a marker, including the case Yjs settles with === on the caller's own
+// object. Entries therefore compare by content, which keeps that case a no-op,
+// as it is in Yjs. A missing key and a nil value are the same "no formatting"
+// state.
+func attrEqual(a, b any) bool { return attrEqualWithBudget(a, b, nil) }
+
+func attrEqualWithBudget(a, b any, budget *ProcessingBudget) bool {
+	budget.mustWork(1)
+	if jsStrictEqual(a, b) {
+		return true
 	}
-	return reflect.DeepEqual(a, b)
+	ea, ok := jsEntries(a, budget)
+	if !ok {
+		return false
+	}
+	eb, ok := jsEntries(b, budget)
+	if !ok || len(ea) != len(eb) {
+		return false
+	}
+	for k, v := range ea {
+		w, has := eb[k]
+		if !has || !attrEqualWithBudget(v, w, budget) {
+			return false
+		}
+	}
+	return true
+}
+
+// jsEntries returns v's own enumerable properties as JS sees them: a map's
+// keys, or a slice's indices as decimal strings. It reports false for a value
+// that is not a JS object, which `typeof x === 'object'` excludes from the
+// flat compare.
+func jsEntries(v any, budget *ProcessingBudget) (map[string]any, bool) {
+	switch t := v.(type) {
+	case nil:
+		return nil, false
+	case map[string]any:
+		return t, true
+	case []byte:
+		budget.mustAllocate(uint64(len(t))*128 + 64)
+		out := make(map[string]any, len(t))
+		for i, b := range t {
+			out[strconv.Itoa(i)] = float64(b)
+		}
+		return out, true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Map:
+		if rv.Type().Key().Kind() != reflect.String {
+			return nil, false
+		}
+		budget.mustAllocate(uint64(rv.Len())*128 + 64)
+		out := make(map[string]any, rv.Len())
+		for iter := rv.MapRange(); iter.Next(); {
+			out[iter.Key().String()] = iter.Value().Interface()
+		}
+		return out, true
+	case reflect.Slice, reflect.Array:
+		budget.mustAllocate(uint64(rv.Len())*128 + 64)
+		out := make(map[string]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out[strconv.Itoa(i)] = rv.Index(i).Interface()
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+// attrState is an attribute map that iterates in insertion order, like the JS
+// Maps Yjs keeps a cursor's current and negated attributes in: the order
+// decides which marker each attribute gets, so it is observable.
+type attrState struct {
+	keys []string
+	vals map[string]any
+}
+
+func (s *attrState) len() int { return len(s.keys) }
+
+func (s *attrState) get(key string) (any, bool) {
+	v, ok := s.vals[key]
+	return v, ok
+}
+
+// set keeps an existing key's position, as Map.set does.
+func (s *attrState) set(key string, val any) {
+	if s.vals == nil {
+		s.vals = make(map[string]any)
+	}
+	if _, ok := s.vals[key]; !ok {
+		s.keys = append(s.keys, key)
+	}
+	s.vals[key] = val
+}
+
+func (s *attrState) del(key string) {
+	if _, ok := s.vals[key]; !ok {
+		return
+	}
+	delete(s.vals, key)
+	for i, k := range s.keys {
+		if k == key {
+			s.keys = append(s.keys[:i], s.keys[i+1:]...)
+			return
+		}
+	}
+}
+
+func (s *attrState) clone(budget *ProcessingBudget) attrState {
+	if s.len() > 0 {
+		budget.mustAllocate(uint64(s.len()) * 128)
+	}
+	c := attrState{keys: slices.Clone(s.keys)}
+	if len(s.vals) > 0 {
+		c.vals = maps.Clone(s.vals)
+	}
+	return c
+}
+
+// apply passes a live marker: a nil value clears the key.
+func (s *attrState) apply(cf *ContentFormat) {
+	if cf.Val == nil {
+		s.del(cf.Key)
+	} else {
+		s.set(cf.Key, cf.Val)
+	}
 }
 
 // itemTextPos is a cursor into a YText's item list, mirroring Yjs JS's
@@ -948,7 +736,7 @@ type itemTextPos struct {
 	left  *Item
 	right *Item
 	index int
-	cur   Attributes
+	cur   attrState
 }
 
 // forward advances the cursor one item rightward, updating cur when passing a
@@ -966,7 +754,7 @@ func (p *itemTextPos) forward() {
 	}
 	if cf, ok := p.right.Content.(*ContentFormat); ok {
 		if !p.right.Deleted {
-			updateAttr(p.cur, cf)
+			p.cur.apply(cf)
 		}
 	} else if !p.right.Deleted {
 		p.index += p.right.Content.Len()
@@ -992,7 +780,7 @@ func (p *itemTextPos) advance(txn *Transaction, n int) {
 
 		if cf, ok := p.right.Content.(*ContentFormat); ok {
 			if !p.right.Deleted {
-				updateAttr(p.cur, cf)
+				p.cur.apply(cf)
 			}
 		} else if !p.right.Deleted {
 			itemLen := p.right.Content.Len()
@@ -1028,23 +816,91 @@ func updateAttr(attrs Attributes, cf *ContentFormat) {
 // is the live neighbour from leftNeighbourAt (nil = document head); the returned
 // anchor is the last adjacent tombstone (or the original left when none).
 //
-// Only deleted items are skipped — not live ContentFormat markers. Yjs's full
-// minimizeAttributeChanges also skips redundant matching markers, but that
-// affects only concurrent *formatted*-text edits (not exercised here) and would
-// entangle the attribute-diff logic; the tombstone skip alone is what the
-// convergence bug requires.
-func (t *abstractType) skipDeletedForTextAnchor(left *Item) *Item {
+// In formatted text it also skips live markers that restate the attributes in
+// effect at left, as minimizeAttributeChanges does with an inheriting insert's
+// attributes, and then returns those attributes (nil when it needed none).
+// They come from attrsAfter, so only the first keystroke after a format change
+// next to a marker walks the text.
+func (t *abstractType) skipDeletedForTextAnchor(left *Item) (*Item, *attrState) {
+	anchor := left
+	var attrs *attrState
 	next := t.start
 	if left != nil {
 		next = left.Right
 	}
-	for next != nil && next.Deleted {
+	for next != nil {
 		t.localWork()
-
+		if !next.Deleted {
+			if !t.hasFormatting {
+				break
+			}
+			cf, ok := next.Content.(*ContentFormat)
+			if !ok {
+				break
+			}
+			if attrs == nil {
+				s := t.attrsAfter(anchor)
+				attrs = &s
+			}
+			if v, _ := attrs.get(cf.Key); !attrEqualWithBudget(v, cf.Val, t.doc.processingBudget) {
+				break
+			}
+		}
 		left = next
 		next = next.Right
 	}
-	return left
+	return left, attrs
+}
+
+// attrsAfterCache holds the attributes in effect just after the live
+// countable item containing id, as of format generation gen. No marker lies
+// inside an item, so a split or merge of that item leaves them unchanged.
+type attrsAfterCache struct {
+	id    ID
+	gen   uint64
+	ok    bool
+	attrs attrState
+}
+
+// cachedAttrsAfter returns a copy of the attributes in effect just after item,
+// a live countable item, when the cache holds them.
+func (t *abstractType) cachedAttrsAfter(item *Item) (attrState, bool) {
+	c := &t.attrCache
+	if item == nil || !c.ok || c.gen != t.fmtGen || c.id.Client != item.ID.Client ||
+		c.id.Clock < item.ID.Clock || c.id.Clock >= item.ID.Clock+uint64(item.Content.Len()) {
+		return attrState{}, false
+	}
+	return c.attrs.clone(t.doc.processingBudget), true
+}
+
+// cacheAttrsAfter records attrs, which the caller no longer mutates, as the
+// attributes in effect just after item, a live countable item. Cold texts
+// keep no cache, so they stay a cache-free oracle.
+func (t *abstractType) cacheAttrsAfter(item *Item, attrs attrState) {
+	if !t.disableMarkers {
+		t.attrCache = attrsAfterCache{id: item.ID, gen: t.fmtGen, ok: true, attrs: attrs}
+	}
+}
+
+// attrsAfter returns the attributes in effect just after item, a live
+// countable item or nil for the start, walking from the start on a cache miss.
+func (t *abstractType) attrsAfter(item *Item) attrState {
+	if item == nil {
+		return attrState{}
+	}
+	if s, ok := t.cachedAttrsAfter(item); ok {
+		return s
+	}
+	var s attrState
+	for it := t.start; it != nil && it != item; it = it.Right {
+		t.localWork()
+		if cf, ok := it.Content.(*ContentFormat); ok && !it.Deleted {
+			t.doc.processingBudget.mustAllocate(128)
+			s.apply(cf)
+		}
+	}
+	t.cacheAttrsAfter(item, s.clone(t.doc.processingBudget))
+	return s
 }
 
 // findTextPos returns a cursor at logical position index, splitting the
@@ -1065,7 +921,7 @@ func (t *abstractType) findTextPos(txn *Transaction, index int) *itemTextPos {
 	// runs its loop for count<=0 and returns right=t.start unconditionally).
 	if !t.disableMarkers && !t.hasFormatting {
 		if index <= 0 {
-			return &itemTextPos{right: t.start, cur: make(Attributes)}
+			return &itemTextPos{right: t.start}
 		}
 		left, offset := t.leftNeighbourAt(index)
 		if offset > 0 {
@@ -1075,7 +931,7 @@ func (t *abstractType) findTextPos(txn *Transaction, index int) *itemTextPos {
 		if pidx > t.length {
 			pidx = t.length
 		}
-		pos := &itemTextPos{left: left, index: pidx, cur: make(Attributes)}
+		pos := &itemTextPos{left: left, index: pidx}
 		if left != nil {
 			pos.right = left.Right
 		} else {
@@ -1083,7 +939,17 @@ func (t *abstractType) findTextPos(txn *Transaction, index int) *itemTextPos {
 		}
 		return pos
 	}
-	pos := &itemTextPos{right: t.start, cur: make(Attributes)}
+	// A cached state just after the item ending at index saves the walk.
+	if index > 0 && index <= t.length && !t.disableMarkers && t.attrCache.ok && t.attrCache.gen == t.fmtGen {
+		left, offset := t.leftNeighbourAt(index)
+		if cur, ok := t.cachedAttrsAfter(left); ok {
+			if offset > 0 {
+				splitItem(txn, left, offset)
+			}
+			return &itemTextPos{left: left, right: left.Right, index: index, cur: cur}
+		}
+	}
+	pos := &itemTextPos{right: t.start}
 	pos.advance(txn, index)
 	return pos
 }
@@ -1112,11 +978,11 @@ func (t *abstractType) insertFormatAt(txn *Transaction, pos *itemTextPos, key st
 // minimizeAttributeChanges advances the cursor past leading deleted items and
 // ContentFormat markers that already match the requested attributes, so no
 // redundant opening marker is inserted. Mirrors Yjs minimizeAttributeChanges.
-func minimizeAttributeChanges(pos *itemTextPos, attrs Attributes) {
+func minimizeAttributeChanges(pos *itemTextPos, attrs Attributes, budget *ProcessingBudget) {
 	for pos.right != nil {
 		if pos.right.Deleted {
 			// advance
-		} else if cf, ok := pos.right.Content.(*ContentFormat); ok && attrEqual(attrs[cf.Key], cf.Val) {
+		} else if cf, ok := pos.right.Content.(*ContentFormat); ok && attrEqualWithBudget(attrs[cf.Key], cf.Val, budget) {
 			// redundant marker already matching the target — advance
 		} else {
 			break
@@ -1129,15 +995,15 @@ func minimizeAttributeChanges(pos *itemTextPos, attrs Attributes) {
 // state at the cursor, returning the negated map of values to restore after the
 // range (a key present with a nil value means "restore to no formatting").
 // Mirrors Yjs insertAttributes.
-func (t *abstractType) insertAttributes(txn *Transaction, pos *itemTextPos, keys []string, attrs Attributes) Attributes {
-	negated := make(Attributes)
+func (t *abstractType) insertAttributes(txn *Transaction, pos *itemTextPos, keys []string, attrs Attributes) *attrState {
+	negated := &attrState{}
 	for _, key := range keys {
 		t.localWork()
 
 		val := attrs[key]
-		curVal := pos.cur[key] // nil when absent
-		if !attrEqual(curVal, val) {
-			negated[key] = curVal
+		curVal, _ := pos.cur.get(key) // nil when absent
+		if !attrEqualWithBudget(curVal, val, txn.budget) {
+			negated.set(key, curVal)
 			t.insertFormatAt(txn, pos, key, val)
 		}
 	}
@@ -1147,8 +1013,8 @@ func (t *abstractType) insertAttributes(txn *Transaction, pos *itemTextPos, keys
 // insertNegatedAttributes restores the negated values at the cursor. It first
 // skips over deleted items and existing markers that already provide a negated
 // value (dropping those keys), then inserts a marker for each remaining negated
-// key. Mirrors Yjs insertNegatedAttributes.
-func (t *abstractType) insertNegatedAttributes(txn *Transaction, pos *itemTextPos, negated Attributes, keys []string) {
+// key in negated's order. Mirrors Yjs insertNegatedAttributes.
+func (t *abstractType) insertNegatedAttributes(txn *Transaction, pos *itemTextPos, negated *attrState) {
 	for pos.right != nil {
 		t.localWork()
 
@@ -1157,20 +1023,75 @@ func (t *abstractType) insertNegatedAttributes(txn *Transaction, pos *itemTextPo
 			continue
 		}
 		if cf, ok := pos.right.Content.(*ContentFormat); ok {
-			if v, has := negated[cf.Key]; has && attrEqual(v, cf.Val) {
-				delete(negated, cf.Key)
+			if v, has := negated.get(cf.Key); has && attrEqualWithBudget(v, cf.Val, txn.budget) {
+				negated.del(cf.Key)
 				pos.forward()
 				continue
 			}
 		}
 		break
 	}
-	for _, key := range keys {
-		t.localWork()
+	for _, key := range negated.keys {
+		v, _ := negated.get(key)
+		t.insertFormatAt(txn, pos, key, v)
+	}
+}
 
-		if v, has := negated[key]; has {
-			t.insertFormatAt(txn, pos, key, v)
+// insertText inserts content at pos carrying exactly attrs, then advances pos
+// past it. Mirrors Yjs insertText: attributes in effect at pos that attrs does
+// not name are cleared, opening markers precede the content and closing
+// markers restore the surrounding formatting after it. With cache, it leaves
+// the attributes just after content cached for a following insert there.
+func (t *abstractType) insertText(txn *Transaction, pos *itemTextPos, content Content, attrs Attributes, cache bool) {
+	// Every key in effect at pos joins attrs as a clear (a missing key reads
+	// as nil below), after the caller's keys and in the order it took effect,
+	// as in Yjs. The caller's keys are sorted: a Go map has no insertion order.
+	if b := txn.budget; b != nil {
+		b.mustAllocate(uint64(len(attrs)+pos.cur.len()) * 32)
+		b.mustWork(uint64(pos.cur.len()) + uint64(len(attrs))*nLog(uint64(len(attrs))))
+	}
+	keys := make([]string, 0, len(attrs)+pos.cur.len())
+	for k := range attrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range pos.cur.keys {
+		if _, ok := attrs[k]; !ok {
+			keys = append(keys, k)
 		}
+	}
+
+	minimizeAttributeChanges(pos, attrs, txn.budget)
+	negated := t.insertAttributes(txn, pos, keys, attrs)
+
+	origin, _ := itemOrigins(pos.left, t)
+	var originRight *ID
+	if pos.right != nil {
+		id := pos.right.ID
+		originRight = &id
+	}
+	item := &Item{
+		ID:          ID{Client: txn.doc.clientID, Clock: txn.doc.store.NextClock(txn.doc.clientID)},
+		Origin:      origin,
+		OriginRight: originRight,
+		Left:        pos.left,
+		Parent:      t,
+		Content:     content,
+	}
+	if pos.index > 0 {
+		t.insertHint = pos.index
+	}
+	item.integrate(txn, 0)
+	pos.right = item
+	pos.forward()
+	var after attrState
+	if cache {
+		after = pos.cur.clone(t.doc.processingBudget)
+	}
+
+	t.insertNegatedAttributes(txn, pos, negated)
+	if cache {
+		t.cacheAttrsAfter(item, after) // the closing markers lie after item
 	}
 }
 
@@ -1397,7 +1318,7 @@ func (txt *YText) ApplyDelta(txn *Transaction, delta []Delta) {
 	// pos starts at index 0 — equivalent to t.findTextPos(txn, 0), just
 	// without that call's marker-lookup machinery for a position we already
 	// know statically.
-	pos := &itemTextPos{right: t.start, cur: make(Attributes)}
+	pos := &itemTextPos{right: t.start}
 	for _, d := range delta {
 		switch d.Op {
 		case DeltaOpInsert:
@@ -1405,218 +1326,27 @@ func (txt *YText) ApplyDelta(txn *Transaction, delta []Delta) {
 				t.applyDeltaInsert(txn, pos, d.Insert, d.Attributes)
 			}
 		case DeltaOpDelete:
-			t.applyDeltaDelete(txn, pos, d.Delete)
+			t.deleteText(txn, pos, d.Delete, &pos.cur)
 		case DeltaOpRetain:
-			if len(d.Attributes) > 0 {
-				t.applyFormatAtPos(txn, pos, d.Retain, d.Attributes)
-			} else {
-				pos.advance(txn, d.Retain)
-			}
+			// Yjs runs formatText for every retain, so one of 0 still steps
+			// past tombstones and markers its attributes already match.
+			t.applyFormatAtPos(txn, pos, d.Retain, d.Attributes)
 		}
 	}
 }
 
-// applyDeltaInsert inserts text, or any other value as an embed (Yjs
-// applyDelta parity), at the cursor pos, mirroring YText.Insert's
-// item construction (attribute open/close markers, tombstone-skipping
-// anchor) exactly — but sourcing the "current attributes" diff input from
-// pos.cur (already tracked incrementally by the cursor) instead of a fresh
-// currentAttributesAt walk from t.start. This is safe because the opening
-// markers this function inserts are always paired with closing markers that
-// restore the exact pre-insert value (or absence) for each touched key, so
-// the net effect on the ambient format state — and therefore on pos.cur — is
-// zero: leaving pos.cur untouched here is equivalent to (and cheaper than)
-// walking it past the new markers. Advances pos past the inserted run.
+// applyDeltaInsert inserts text, or any other value as an embed, at the
+// cursor pos and advances pos past it. As in Yjs applyDelta, the insert
+// carries exactly the op's attributes: nil clears every attribute in effect.
 func (t *abstractType) applyDeltaInsert(txn *Transaction, pos *itemTextPos, ins any, attrs Attributes) {
-	var content Content
-	n := 1
 	if text, ok := ins.(string); ok {
 		if text == "" {
 			return
 		}
-		content, n = NewContentString(text), utf16Len(text)
-	} else {
-		content = NewContentEmbed(ins)
-	}
-
-	// Anchor after any adjacent tombstones (Yjs text-insert parity, #160),
-	// same as YText.Insert. Resync pos.right so the cursor invariant
-	// (right == left.Right, or t.start when left is nil) holds afterward.
-	left := t.skipDeletedForTextAnchor(pos.left)
-	pos.left = left
-	if left != nil {
-		pos.right = left.Right
-	} else {
-		pos.right = t.start
-	}
-
-	type diffEntry struct {
-		key    string
-		newVal any
-		oldVal any
-		hadKey bool
-	}
-	var diff []diffEntry
-	if len(attrs) > 0 {
-		keys := make([]string, 0, len(attrs))
-		for k := range attrs {
-			t.localWork()
-
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			t.localWork()
-
-			newVal := attrs[k]
-			oldVal, hadKey := pos.cur[k]
-			if !hadKey && newVal == nil {
-				continue
-			}
-			if hadKey && reflect.DeepEqual(oldVal, newVal) {
-				continue
-			}
-			diff = append(diff, diffEntry{key: k, newVal: newVal, oldVal: oldVal, hadKey: hadKey})
-		}
-	}
-
-	var origin *ID
-	var originRight *ID
-	if left != nil {
-		end := left.ID.Clock + uint64(left.Content.Len()) - 1
-		origin = &ID{Client: left.ID.Client, Clock: end}
-		if left.Right != nil {
-			id := left.Right.ID
-			originRight = &id
-		}
-	} else if t.start != nil {
-		id := t.start.ID
-		originRight = &id
-	}
-
-	clock := txn.doc.store.NextClock(txn.doc.clientID)
-
-	for _, d := range diff {
-		t.localWork()
-
-		fmtItem := &Item{
-			ID:          ID{Client: txn.doc.clientID, Clock: clock},
-			Origin:      origin,
-			OriginRight: originRight,
-			Left:        left,
-			Parent:      t,
-			Content:     NewContentFormat(d.key, d.newVal),
-		}
-		fmtItem.integrate(txn, 0)
-		left = fmtItem
-		origin = &ID{Client: fmtItem.ID.Client, Clock: fmtItem.ID.Clock}
-		originRight = nil
-		clock = txn.doc.store.NextClock(txn.doc.clientID)
-	}
-
-	item := &Item{
-		ID:          ID{Client: txn.doc.clientID, Clock: clock},
-		Origin:      origin,
-		OriginRight: originRight,
-		Left:        left,
-		Parent:      t,
-		Content:     content,
-	}
-	if pos.index > 0 {
-		t.insertHint = pos.index
-	}
-	item.integrate(txn, 0)
-	// Always advance the anchor past the just-inserted item — regardless of
-	// whether it carried its own attributes (diff non-empty) — so the cursor
-	// invariant (pos.left/pos.right bracket the position immediately after
-	// this insert) holds for whatever op comes next. Previously this was
-	// only done inside the `len(diff) > 0` branch below (as part of setting
-	// up the closing-marker chain's origin), which left pos stale after a
-	// plain attribute-less insert: the following op would re-anchor at the
-	// PRE-insert position and could integrate out of order (#181 follow-up).
-	left = item
-
-	if len(diff) > 0 {
-		origin = &ID{
-			Client: item.ID.Client,
-			Clock:  item.ID.Clock + uint64(item.Content.Len()) - 1,
-		}
-		if left.Right != nil {
-			rid := left.Right.ID
-			originRight = &rid
-		} else {
-			originRight = nil
-		}
-		clock = txn.doc.store.NextClock(txn.doc.clientID)
-
-		for _, d := range diff {
-			t.localWork()
-
-			var revertVal any
-			if d.hadKey {
-				revertVal = d.oldVal
-			}
-			closeItem := &Item{
-				ID:          ID{Client: txn.doc.clientID, Clock: clock},
-				Origin:      origin,
-				OriginRight: originRight,
-				Left:        left,
-				Parent:      t,
-				Content:     NewContentFormat(d.key, revertVal),
-			}
-			closeItem.integrate(txn, 0)
-			left = closeItem
-			origin = &ID{Client: closeItem.ID.Client, Clock: closeItem.ID.Clock}
-			originRight = nil
-			clock = txn.doc.store.NextClock(txn.doc.clientID)
-		}
-	}
-
-	pos.left = left
-	pos.index += n
-}
-
-// applyDeltaDelete deletes length countable units starting at the cursor pos,
-// mirroring deleteRange's per-item tombstone walk exactly but resuming from
-// the already-known cursor instead of re-resolving the start item — pos.right
-// is already the correct bracket item, so (unlike deleteRange) no leading
-// split-at-index-in-item step is needed. A delete never advances the cursor's
-// logical index (pos.index is left unchanged; only pos.left/pos.right move).
-// Live ContentFormat markers within the deleted span are walked over (their
-// contribution to pos.cur is applied) rather than skipped blindly, since a
-// delete never removes a marker itself (deleteRange only tombstones countable
-// content) and any such marker is still live and in scope at the cursor after
-// the delete completes.
-func (t *abstractType) applyDeltaDelete(txn *Transaction, pos *itemTextPos, length int) {
-	if length <= 0 {
+		t.insertText(txn, pos, NewContentString(text), attrs, false)
 		return
 	}
-	origLen := length
-	for pos.right != nil && length > 0 {
-		t.localWork()
-
-		item := pos.right
-		if !item.Deleted {
-			if cf, ok := item.Content.(*ContentFormat); ok {
-				updateAttr(pos.cur, cf)
-			} else if item.Content.IsCountable() {
-				n := item.Content.Len()
-				if n <= length {
-					item.delete(txn)
-					length -= n
-				} else {
-					splitItem(txn, item, length)
-					item.delete(txn)
-					length = 0
-				}
-			}
-		}
-		pos.left = pos.right
-		pos.right = pos.right.Right
-	}
-	if deleted := origLen - length; deleted > 0 {
-		t.updateMarkerChanges(pos.index, -deleted)
-	}
+	t.insertText(txn, pos, NewContentEmbed(ins), attrs, false)
 }
 
 // ObserveDeep registers fn to be called after any transaction that modifies

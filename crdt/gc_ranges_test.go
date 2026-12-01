@@ -156,3 +156,23 @@ func gcTxnDeleteSetLinearScan(doc *Doc, txn *Transaction) {
 		}
 	}
 }
+
+func BenchmarkGCTransactionSparseRanges(b *testing.B) {
+	for _, size := range []int{1000, 10000, 50000} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			doc := newTestDoc(1)
+			defer doc.Destroy()
+			txn := newTxn(doc)
+			for i := 0; i < size; i++ {
+				doc.store.Append(&Item{ID: ID{Client: 1, Clock: uint64(i)}, Content: NewContentDeleted(1), Deleted: true})
+				if i%10 == 0 {
+					txn.deleteSet.clients[1] = append(txn.deleteSet.clients[1], DeleteRange{Clock: uint64(i), Len: 1})
+				}
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				gcTxnDeleteSet(doc, txn)
+			}
+		})
+	}
+}

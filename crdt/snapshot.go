@@ -70,6 +70,7 @@ func DecodeSnapshot(data []byte) (*Snapshot, error) {
 	if err != nil {
 		return nil, wrapUpdateErr(err)
 	}
+	ds.order = nil // a snapshot's delete set is only queried, so it matches one built from the store
 
 	n, err := dec.ReadVarUint()
 	if err != nil {
@@ -122,6 +123,131 @@ func EqualSnapshots(a, b *Snapshot) bool {
 		}
 	}
 	return true
+}
+
+// SnapshotContainsUpdateV1 reports whether snap already holds everything the
+// V1 update carries: every struct in update lies below snap's state vector,
+// and every deletion in it is in snap's delete set, so applying update to the
+// document snap was taken from would change nothing. update is decoded
+// without being integrated; one that does not decode returns an error
+// wrapping ErrInvalidUpdate. Matches Yjs snapshotContainsUpdate.
+func SnapshotContainsUpdateV1(snap *Snapshot, update []byte) (bool, error) {
+	structs, ds, err := decodeStructsV1(newScratchDoc(), update)
+	if err != nil {
+		return false, err
+	}
+	for client, items := range structs {
+		held := snap.StateVector.Clock(client)
+		for _, item := range items {
+			if item.ID.Clock+uint64(item.Content.Len()) > held {
+				return false, nil
+			}
+		}
+	}
+	for client, ranges := range ds.clients {
+		for _, r := range ranges {
+			if !deleteSetCovers(snap.DeleteSet, client, r) {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+// DocContainsUpdateV1 reports whether doc already holds everything the V1
+// update carries, as SnapshotContainsUpdateV1(CaptureSnapshot(doc), update)
+// does, without building a snapshot: update is decoded before doc is locked,
+// doc is held under its read lock only, its structs are compared against
+// doc's clocks, and its deletion ranges are checked against doc's store in
+// one forward pass per client. update is not integrated; one that does not
+// decode returns an error wrapping ErrInvalidUpdate.
+func DocContainsUpdateV1(doc *Doc, update []byte) (bool, error) {
+	structs, ds, err := decodeStructsV1(newScratchDoc(), update)
+	if err != nil {
+		return false, err
+	}
+	doc.mu.RLock()
+	defer doc.mu.RUnlock()
+	return storeContains(doc.store, structs, ds), nil
+}
+
+// storeContains reports whether store holds every struct and deletion of a
+// decoded update. Caller must hold the document lock.
+func storeContains(store *StructStore, structs map[ClientID][]*Item, ds DeleteSet) bool {
+	for client, items := range structs {
+		held := store.NextClock(client)
+		for _, item := range items {
+			if item.ID.Clock+uint64(item.Content.Len()) > held {
+				return false
+			}
+		}
+	}
+	for client, ranges := range ds.clients {
+		if !storeDeletes(store.clients[client], ranges) {
+			return false
+		}
+	}
+	return true
+}
+
+// storeDeletes reports whether every clock in ranges is held by a deleted
+// struct in items, the condition buildDeleteSet records. ranges must be sorted
+// by clock, as a decoded delete set's are. The cursor into items only moves
+// forward, by a galloping search from where the previous range ended, so the
+// cost grows with the log of each gap between ranges rather than with the
+// log of the store, and a delete set covering the whole store costs one pass.
+func storeDeletes(items []*Item, ranges []DeleteRange) bool {
+	i := 0
+	for _, r := range ranges {
+		if r.Len == 0 {
+			continue
+		}
+		clock, end := r.Clock, r.Clock+r.Len
+		i = seekItem(items, i, clock)
+		for {
+			if i < 0 || i >= len(items) || !items[i].Deleted || !itemHolds(items[i], clock) {
+				return false
+			}
+			clock = items[i].ID.Clock + uint64(items[i].Content.Len())
+			if clock >= end {
+				break
+			}
+			i++
+		}
+	}
+	return true
+}
+
+// seekItem returns the index of the last struct in items, at from or after it,
+// that starts at or before clock, or from-1 when none does. It gallops forward
+// from from and then binary-searches the last step.
+func seekItem(items []*Item, from int, clock uint64) int {
+	lo, step := from, 1
+	for lo+step < len(items) && items[lo+step].ID.Clock <= clock {
+		lo += step
+		step *= 2
+	}
+	hi := min(lo+step, len(items))
+	window := items[lo:hi]
+	return lo + sort.Search(len(window), func(k int) bool { return window[k].ID.Clock > clock }) - 1
+}
+
+// itemHolds reports whether clock lies within item's clock range.
+func itemHolds(item *Item, clock uint64) bool {
+	return item.ID.Clock <= clock && clock < item.ID.Clock+uint64(item.Content.Len())
+}
+
+// deleteSetCovers reports whether ds marks every clock in r deleted for
+// client. It relies on ds being sorted and compacted (sortAndCompact), as every
+// DeleteSet buildDeleteSet or decodeDeleteSet returns is, so a covered range
+// lies inside a single one of ds's ranges.
+func deleteSetCovers(ds DeleteSet, client ClientID, r DeleteRange) bool {
+	if r.Len == 0 {
+		return true
+	}
+	ranges := ds.clients[client]
+	i := sort.Search(len(ranges), func(i int) bool { return ranges[i].Clock+ranges[i].Len > r.Clock })
+	return i < len(ranges) && ranges[i].Clock <= r.Clock && r.Clock+r.Len <= ranges[i].Clock+ranges[i].Len
 }
 
 // CreateDocFromSnapshot reconstructs the document state captured by snap into a
@@ -211,7 +337,8 @@ func encodeFromSnapshotLocked(doc *Doc, snap *Snapshot) []byte {
 			groups = append(groups, clientGroup{client, relevant})
 		}
 	}
-	sort.Slice(groups, func(i, j int) bool { return groups[i].client < groups[j].client })
+	// Yjs writes clients in descending order.
+	sort.Slice(groups, func(i, j int) bool { return groups[i].client > groups[j].client })
 
 	enc.WriteVarUint(uint64(len(groups)))
 	for _, g := range groups {
@@ -229,8 +356,8 @@ func encodeFromSnapshotLocked(doc *Doc, snap *Snapshot) []byte {
 	return enc.Bytes()
 }
 
-// gcTxnDeleteSet is the per-transaction counterpart to RunGC (#78 H1, v1.15.0).
-// Called from transactInternal under the doc lock, after buildPhase2 has
+// gcTxnDeleteSet is the per-transaction counterpart to RunGC.
+// Called from collectAndEncodeLocked under the doc lock, after buildPhase2 has
 // captured observer deltas. For every item tombstoned in this transaction,
 // replaces its Content with a length-only ContentDeleted placeholder so
 // long-running documents don't retain full content for items that will
@@ -322,8 +449,11 @@ func RunGC(doc *Doc) {
 			itemCD, itemIsCD := item.Content.(*ContentDeleted)
 
 			// Merge only when both are tombstones, directly adjacent in the
-			// linked list (no gap, no interleaving items), and clocks are
-			// contiguous (prev.Clock+prev.Len == item.Clock).
+			// linked list (no gap, no interleaving items), clocks are
+			// contiguous (prev.Clock+prev.Len == item.Clock), and the merged
+			// tombstone still encodes item's position: item's Origin is prev's
+			// last clock and both share an OriginRight (Yjs Item.mergeWith).
+			// A live item whose origin is inside item moves on decode otherwise.
 			prev := func() *Item {
 				if len(kept) == 0 {
 					return nil
@@ -333,7 +463,9 @@ func RunGC(doc *Doc) {
 			if prevIsCDItem && itemIsCD &&
 				gcMergeable(prev, item) &&
 				prev.Right == item && item.Left == prev &&
-				prev.ID.Clock+uint64(prev.Content.Len()) == item.ID.Clock {
+				prev.ID.Clock+uint64(prev.Content.Len()) == item.ID.Clock &&
+				item.Origin != nil && item.Origin.Client == client && item.Origin.Clock == item.ID.Clock-1 &&
+				originIDEquals(prev.OriginRight, item.OriginRight) {
 				// Absorb item into prev: extend the tombstone length, rewire
 				// the linked list, and drop item from the store slice.
 				prevCD.length += itemCD.length

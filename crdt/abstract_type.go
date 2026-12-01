@@ -78,6 +78,24 @@ type abstractType struct {
 	// always safe — once we walk past a deleted item we never need to revisit.
 	firstLiveCache *Item
 
+	// hasFormatting becomes true the first time a ContentFormat item is
+	// integrated into this type (locally via YText.Format or remotely via
+	// an update). Mirrors Yjs's _hasFormatting flag. YText.Delete uses this
+	// to skip the (expensive) per-deleted-item cleanup walk on types that
+	// have never had formatting applied — the dominant cost on head-delete
+	// workloads in plain-text documents. Once true, stays true.
+	hasFormatting bool
+
+	// cleanFormatting is Yjs's _hasFormatting, which gates the remote format
+	// cleanup. Unlike hasFormatting it is not carried over when a root
+	// placeholder is first accessed, as Yjs's new YText starts without it.
+	cleanFormatting bool
+
+	// fmtGen counts integrations and deletions of this type's format
+	// markers; attrCache is valid only for the generation it was taken at.
+	fmtGen    uint64
+	attrCache attrsAfterCache
+
 	// markers is a small cache of (rendered index → *Item) search markers,
 	// modelled on Yjs's ArraySearchMarker, replacing the old posCache. Capped
 	// at maxSearchMarker entries. The write path (findMarkerMut, called from
@@ -90,13 +108,6 @@ type abstractType struct {
 	// which marker to evict/refresh (LRU-by-recency) in markPosition/
 	// markPositionAt.
 	markerTimestamp uint64
-	// hasFormatting becomes true the first time a ContentFormat item is
-	// integrated into this type (locally via YText.Format or remotely via
-	// an update). Mirrors Yjs's _hasFormatting flag. YText.Delete uses this
-	// to skip the (expensive) per-deleted-item cleanup walk on types that
-	// have never had formatting applied — the dominant cost on head-delete
-	// workloads in plain-text documents. Once true, stays true.
-	hasFormatting bool
 
 	// disableMarkers is a test-only seam that forces findMarkerRO (and, once
 	// later tasks add a marker-aware write path, the rest of the

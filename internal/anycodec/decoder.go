@@ -3,6 +3,7 @@
 package anycodec
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -340,11 +341,11 @@ func (d *Decoder) readAny(bigInt func(int64) any, depth int, skip bool) (any, er
 		}
 		return d.ReadVarString()
 	case 116:
-		b, err := d.readVarBytes(!skip)
-		if skip {
+		b, err := d.readVarBytes(false)
+		if skip || err != nil {
 			return nil, err
 		}
-		return b, err
+		return bytes.Clone(b), nil
 	case 117:
 		n, err := d.ReadVarUint()
 		if err != nil {
