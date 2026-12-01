@@ -231,6 +231,26 @@ func TestUnit_PendingResolver_InterleavedClientsBoundWork(t *testing.T) {
 	require.LessOrEqual(t, work.lengths, 32*n, "interleaved clients must not fall back to full retry passes")
 }
 
+func TestUnit_PendingResolver_InterleavedTailsWithConcurrentInserts(t *testing.T) {
+	const clients, rounds = 5, 20
+	doc := New(WithClientID(100001))
+	defer doc.Destroy()
+	first, pending := interleavedWorkItems(doc, clients, clients*rounds, &resolverWork{})
+	// Two peers append at the same origin. Deliver the higher client ID first.
+	end := ID{Client: clients, Clock: rounds - 1}
+	pending = append(pending,
+		&Item{ID: ID{Client: 7}, Origin: &end, Content: NewContentString("Y")},
+		&Item{ID: ID{Client: 6}, Origin: &end, Content: NewContentString("X")},
+	)
+	var remaining int
+	doc.Transact(func(txn *Transaction) {
+		require.True(t, tryIntegrate(txn, first))
+		remaining = len(resolvePendingDependencies(txn, pending))
+	})
+	require.Zero(t, remaining, "the complete chain should resolve without a second scheduling pass")
+	require.Equal(t, "XY", doc.GetText("text").ToString())
+}
+
 // Parked items in newest-first order: each full retry pass lands only one.
 func TestUnit_DrainPending_NewestFirstBoundWork(t *testing.T) {
 	const people, n = 5, 2000

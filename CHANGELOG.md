@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Fork integration with upstream v1.57.1
+
+- Restore interleaved checkpoints with fewer dependency retries. Ready
+  same-client successors retain their priority during integration.
+
 ## Fork integration — 2026-10-08 (unreleased)
 
 ### Fixed

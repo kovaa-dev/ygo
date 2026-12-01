@@ -6,6 +6,9 @@ object and changed-key APIs. The budgeted V1 path follows upstream remote
 text cleanup and concurrent edit ordering, and accepts checkpoints written
 by the previous fork.
 
+Checkpoint restore now defers a same-client successor while it is waiting
+for another client's edit. Concurrent inserts keep their Yjs ordering.
+
 ## Fork integration — 2026-10-08 (unreleased)
 
 This fork snapshot combines upstream main through `07bd8f62` with contribution

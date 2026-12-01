@@ -115,7 +115,11 @@ func resolvePendingDependencies(txn *Transaction, pending []*Item) []*Item {
 				// Otherwise deferred tails may scan a growing set of descendants.
 				if successors != nil {
 					if next := successors[index]; next > 0 && state[next-1] == 0 && pending[next-1].ID.Clock == txn.doc.store.NextClock(item.ID.Client) {
-						stack = append(stack, next-1)
+						// A blocked successor could defer consumers already on the stack.
+						txn.budget.mustWork(1)
+						if _, _, blocked := pendingBlocker(pending[next-1], txn.doc.store); !blocked {
+							stack = append(stack, next-1)
+						}
 					}
 				}
 				continue
